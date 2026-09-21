@@ -132,7 +132,7 @@ static void periodic_is_real(void)
     CHECK(id != 0, "StartPeriodicMsg returns a usable id");
 
     mock_clear_tx();
-    usleep(120000);              /* ~12 intervals */
+    sleep_us(120000);            /* ~12 intervals */
     CHECK(tx_contains("att6 6 "), "periodic message actually transmits");
 
     CHECK_EQ(PassThruStopPeriodicMsg(ch, id + 100), ERR_INVALID_MSG_ID,
@@ -140,7 +140,7 @@ static void periodic_is_real(void)
     CHECK_EQ(PassThruStopPeriodicMsg(ch, id), STATUS_NOERROR, "StopPeriodicMsg");
 
     mock_clear_tx();
-    usleep(80000);
+    sleep_us(80000);
     CHECK(!tx_contains("att6 6 "), "stopped periodic message stays stopped");
     shut(dev);
 }
@@ -170,7 +170,7 @@ static void periodic_stop_waits_for_inflight(void)
     mock_delay_transmits(250);
     CHECK_EQ(PassThruStartPeriodicMsg(ch, &m, &id, 10), STATUS_NOERROR,
              "periodic started");
-    usleep(60000);                       /* a transmit is now on the wire */
+    sleep_us(60000);                     /* a transmit is now on the wire */
 
     gettimeofday(&t0, NULL);
     CHECK_EQ(PassThruStopPeriodicMsg(ch, id), STATUS_NOERROR, "StopPeriodicMsg");
@@ -179,7 +179,7 @@ static void periodic_stop_waits_for_inflight(void)
     CHECK(ms >= 50, "Stop waits out the frame already on the wire");
 
     mock_clear_tx();
-    usleep(150000);
+    sleep_us(150000);
     CHECK(!tx_contains("att6 6 "), "and nothing transmits after Stop returns");
     mock_delay_transmits(0);
     shut(dev);
@@ -861,7 +861,7 @@ static void late_reply_is_not_reused(void)
 
     /* The device answers late, after the caller has already given up. */
     mock_push_reply("are 9");
-    usleep(120000);
+    sleep_us(120000);
 
     /* The next command must get its own reply, not the abandoned one. */
     mock_install_openport_responder();
@@ -946,9 +946,9 @@ static void queue_overrun_is_reported(void)
         uint8_t f[] = { 'a','r','6', 0x0B, 0xC0, 0,0,0x10,(uint8_t)i,
                         0x00,0x00,0x07,0xE8, 0x7E, 0x00 };
         mock_push(f, sizeof f);
-        if (i % 2000 == 1999) usleep(20000);   /* the mock's own buffer is 64 KB */
+        if (i % 2000 == 1999) sleep_us(20000); /* the mock's own buffer is 64 KB */
     }
-    usleep(300000);                        /* let the reader drain the pipe */
+    sleep_us(300000);                      /* let the reader drain the pipe */
 
     for (i = 0; i < 4 && !saw_overflow; i++) {
         count = 8;
@@ -981,9 +981,9 @@ static void large_backlog_is_kept_in_order(void)
             uint8_t f[] = { 'a','r','5', 0x0B, 0x00, 0,0,0,0,
                             0x00,0x00,0x03,0x59, (uint8_t)(i >> 8), (uint8_t)i };
             mock_push(f, sizeof f);
-            if (i % 3000 == 2999) usleep(30000);   /* the mock's own buffer is 64 KB */
+            if (i % 3000 == 2999) sleep_us(30000); /* the mock's own buffer is 64 KB */
         }
-        usleep(300000);
+        sleep_us(300000);
         total = 0; in_order = 1;
         do {
             count = 256;

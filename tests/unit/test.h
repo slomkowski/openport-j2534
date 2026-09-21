@@ -3,8 +3,19 @@
 #define TEST_H
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 extern int g_tests, g_fails;
+
+/* Timing tests need sub-second sleeps. nanosleep, not usleep: POSIX.1-2008
+ * removed usleep and the build asks for exactly that profile. */
+static inline void sleep_us(unsigned long us)
+{
+    struct timespec ts;
+    ts.tv_sec  = (time_t)(us / 1000000UL);
+    ts.tv_nsec = (long)(us % 1000000UL) * 1000L;
+    nanosleep(&ts, NULL);
+}
 
 #define CHECK(cond, ...) do {                                   \
     g_tests++;                                                  \

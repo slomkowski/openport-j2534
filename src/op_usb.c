@@ -33,11 +33,18 @@
  * "poll", which we serve with the shortest interval the stack can express. */
 #define OP_MIN_TIMEOUT_MS 1u
 
+/* The cable has two interfaces; see the header comment. Enough to remember
+ * which ones carried a kernel driver before this process displaced it. */
+#define OP_MAX_INTERFACES 2
+
 typedef struct {
     libusb_context       *ctx;
     libusb_device_handle *handle;
     int                   interface_num;
     int                   claimed;
+    /* Interfaces that had a kernel driver bound when we opened the cable, so
+     * close can put it back exactly where it was. */
+    uint8_t               kernel_had[OP_MAX_INTERFACES];
     uint8_t               ep_in;
     uint8_t               ep_out;
     uint16_t              max_packet_in;
@@ -215,7 +222,15 @@ static void usb_close(op_transport *t)
     if (t == NULL || t->impl == NULL) return;
     u = (op_usb *)t->impl;
     if (u->handle != NULL) {
+        int k;
         if (u->claimed) libusb_release_interface(u->handle, u->interface_num);
+        /* Hand the cable back to the kernel in the state we found it. The comm
+         * interface has to go first: cdc_acm probes there and reclaims the data
+         * interface on its own, so the later attach is a no-op that reports
+         * BUSY. Best-effort — macOS never detached anything to begin with. */
+        for (k = 0; k < OP_MAX_INTERFACES; k++)
+            if (u->kernel_had[k] && libusb_kernel_driver_active(u->handle, k) == 0)
+                (void)libusb_attach_kernel_driver(u->handle, k);
         libusb_close(u->handle);
     }
     if (u->ctx != NULL) libusb_exit(u->ctx);
@@ -258,8 +273,9 @@ op_status op_usb_open(op_transport *out)
 
     for (i = 0; i < n; i++) {
         struct libusb_device_descriptor dd;
-        int intf = -1, ms = 0;
+        int intf = -1, ms = 0, k;
         uint8_t ep_in = 0, ep_out = 0;
+        uint8_t kernel_had[OP_MAX_INTERFACES] = { 0 };
         uint16_t mps = 64;
         libusb_device_handle *h = NULL;
 
@@ -279,6 +295,17 @@ op_status op_usb_open(op_transport *out)
             st = from_libusb(r);
             continue;
         }
+
+        /* Note what the kernel had before we disturb it, so close can put it
+         * back. Linux binds cdc_acm to the comm interface, which then claims
+         * the data interface itself; detaching either tears down the whole
+         * ACM device and takes /dev/ttyACM* with it. Reattaching only the
+         * interface we claimed would not bring the node back — cdc_acm probes
+         * on the comm interface — so close reattaches every interface that
+         * had a driver. Without this a run leaves the cable stripped until it
+         * is replugged, and the serial transport cannot open it. */
+        for (k = 0; k < OP_MAX_INTERFACES; k++)
+            kernel_had[k] = libusb_kernel_driver_active(h, k) == 1 ? 1 : 0;
 
         /* Best-effort. macOS refuses this for CDC interfaces and does not need
          * it: the data interface can be claimed regardless. Only a claim
@@ -307,6 +334,7 @@ op_status op_usb_open(op_transport *out)
         u->handle        = h;
         u->interface_num = intf;
         u->claimed       = 1;
+        memcpy(u->kernel_had, kernel_had, sizeof u->kernel_had);
         u->ep_in         = ep_in;
         u->ep_out        = ep_out;
         u->max_packet_in = mps;

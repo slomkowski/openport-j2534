@@ -113,8 +113,14 @@ OLD_DRIVER ?=
 
 diff-tools: tools/usbtap.dylib tests/differential/diff_runner
 # The tap is injected into the runner, so both must be the same slice.
-# macOS defaults some executables to arm64e; pin both to arm64.
-DIFF_ARCH ?= -arch $(UNAME_M)
+# macOS defaults some executables to arm64e; pin both to arm64. -arch is a
+# Clang/Darwin spelling, and elsewhere there is one slice to pick from, so
+# the sanitize and fuzz targets that also carry this flag stay buildable.
+ifeq ($(UNAME_S),Darwin)
+  DIFF_ARCH ?= -arch $(UNAME_M)
+else
+  DIFF_ARCH ?=
+endif
 tools/usbtap.dylib: tools/usbtap/usbtap.c
 	$(CC) $(DIFF_ARCH) -dynamiclib $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $< \
 	      $(LDLIBS) -o $@

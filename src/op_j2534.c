@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #define OP_DEVICE_ID        1UL
@@ -281,7 +282,9 @@ static void *periodic_main(void *arg)
         }
         pthread_mutex_unlock(&g_periodic_lock);
 
-        usleep(2000);
+        /* nanosleep, not usleep: POSIX.1-2008 removed usleep, and the build
+         * asks for exactly that profile. */
+        nanosleep(&(struct timespec){ .tv_sec = 0, .tv_nsec = 2000000L }, NULL);
     }
     return NULL;
 }
