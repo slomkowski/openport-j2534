@@ -7,8 +7,8 @@
 
 extern int g_tests, g_fails;
 
-/* Timing tests need sub-second sleeps. nanosleep, not usleep: POSIX.1-2008
- * removed usleep and the build asks for exactly that profile. */
+/* Sub-second sleeps for timing tests. The build selects POSIX.1-2008, which
+ * has nanosleep and not usleep. */
 static inline void sleep_us(unsigned long us)
 {
     struct timespec ts;

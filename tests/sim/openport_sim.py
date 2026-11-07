@@ -15,9 +15,9 @@ late, desynchronise the stream, truncate a frame, or vanish mid-transfer.
 Fidelity
 --------
 Every command response here was measured against a real OpenPort 2.0
-(firmware 1.17.4877) — see docs/PROTOCOL.md. `check_fidelity.py` re-runs an
-identical command sequence against both the cable and this simulator and diffs
-them, so drift is caught rather than assumed.
+(firmware 1.17.4877) — see docs/PROTOCOL.md. tools/ab-official runs one
+command sequence against the cable and against this simulator, through both the
+vendor DLL and this driver, which is how drift gets caught.
 
 Anything the simulator does that the cable was never observed doing is marked
 MODELLED below, and is our reading of the protocol rather than a measurement.
@@ -35,6 +35,7 @@ import struct
 import sys
 import threading
 import time
+from collections import namedtuple
 
 FW_VERSION = "1.17.4877"
 
@@ -99,15 +100,18 @@ KLINE_LAYOUTS = ("asymmetric", "uniform")
 ECHO_SHAPES   = ("mirror_rx", "data_only", "combined")
 
 
+#: One frame the adapter put on the bus: `payload` is the message as the driver sent it (on CAN,
+#: the 4-byte id first), `periodic` whether the adapter's periodic engine sent it.
+Transmit = namedtuple("Transmit", "time channel payload periodic")
+
+
 class Channel:
     def __init__(self, proto, flags, baud):
         self.proto, self.flags, self.baud = proto, flags, baud
         self.config = dict(PARAMS_BY_PROTOCOL.get(proto, _CAN_PARAMS))
         self.config[1] = baud
         self.filters = {}          # id -> (type, mask, pattern, flowcontrol)
-        self.next_filter_id = 0
         self.periodic = {}         # id -> (interval, payload)
-        self.next_periodic_id = 0
 
 
 class Tp20State:
@@ -155,20 +159,24 @@ class Wire:
         #                       START|END (0xC0) frame with id+data
         self.rx_framing = "measured"
         # How a message longer than one wire frame (250 bytes) is chunked:
-        #   id_first_only   chunks of (id+data); only the first chunk has the id
         #   id_every_chunk  every 0x00/0x40 chunk repeats the 4-byte CAN id
+        #   id_first_only   chunks of (id+data); only the first chunk has the id
         #   old             START carries id + first chunk, 0x00 middles, END last
-        # id_every_chunk is what Tactrix's own DLL reassembles correctly: fed
+        # id_every_chunk is the layout Tactrix's own DLL reassembles: fed
         # id_first_only it drops four bytes per continuation chunk, fed
         # id_every_chunk it returns the 600-byte reply intact (tools/ab-official,
-        # 2026-09-13). Not yet captured from the cable itself.
+        # 2026-09-13). The driver strips the id from every continuation chunk
+        # the same way, so the other two models are kept only to show what a
+        # consumer would see under them. The cable was captured doing it, in
+        # 70-byte chunks (can_frames, PROTOCOL.md 7.6).
         self.chunking = "id_every_chunk"
         # K-line (channels 3, 4) frame layout:
         #   asymmetric  0x00/0x20 data frames carry no timestamp; START/END/0x10
         #               frames carry the 4-byte timestamp and nothing else
         #   uniform     every frame carries the timestamp, as on CAN
         self.kline_layout = "asymmetric"
-        # Shape of a transmit echo when LOOPBACK=1:
+        # Shape of a K-line transmit echo when LOOPBACK=1; mirror_rx measured
+        # on the bench, 2026-09-24 (CAN and ISO15765: OpenPortSim._loopback_echo):
         #   mirror_rx  the receive framing with 0x20 set on every frame
         #   data_only  a single 0x60 frame with id+data, never an announcement
         #   combined   a single 0xE0 frame with id+data
@@ -208,6 +216,16 @@ def can_frames(payload, framing="measured", chunking="id_every_chunk"):
     payload = bytes(payload)
     can_id, body = payload[:4], payload[4:]
     frames = []
+    if framing == "measured" and chunking == "id_every_chunk" and len(body) > 7:
+        # Measured 2026-09-24 over 5 000+ segmented replies (PROTOCOL.md 7.6): the
+        # announcement, then the data as it arrives, the first frame's 6 bytes and
+        # nine consecutive frames (69), then ten at a time (70), each chunk
+        # repeating the id; the 250-byte frame limit is never reached.
+        chunks = [body[:69]] + _split(body[69:], 70) if len(body) > 69 else [body]
+        frames.append((STS_START, can_id))
+        frames += [(0x00, can_id + c) for c in chunks[:-1]]
+        frames.append((STS_END, can_id + chunks[-1]))
+        return frames
     if len(payload) <= MAX_FRAME_PAYLOAD:
         segmented = len(body) > 7                  # needed ISO-TP on the bus
         if framing == "measured":
@@ -259,12 +277,22 @@ class OpenPortSim:
         self.tx_count = 0
         self.tp20 = Tp20State()
         self.tp20_modules = {0x01}      # logical addresses that answer a setup
-        self.tx_times = []   # arrival time of each transmit, for pacing tests
+        self.tx_log = []     # every Transmit, for pacing and bus-order tests
         self.cmd_count = 0
         self._seq = None
         self.closed = False
+        # Measured on the cable 2026-09-24: filter ids count up across every
+        # channel and restart at `ata`/`atz`; periodic ids count up across
+        # channels and sessions alike, never restarting while powered.
+        self.next_filter_id = 0
+        self.next_periodic_id = 0
         self._out = b""
         self._lock = threading.Lock()
+        # Output queued from a timer or periodic thread wakes the pump at once. Without this it
+        # waited for the pump's select timeout, up to 20 ms per reply on top of the modelled delay.
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
         self._rng = 0x2545F4914F6CDD1D
 
     # -- helpers ----------------------------------------------------------
@@ -285,6 +313,11 @@ class OpenPortSim:
     def _emit(self, data):
         with self._lock:
             self._out += data
+            # Under the lock: the pump closes the pipe under it, and a late timer must not write to
+            # a descriptor number the process has since reused.
+            if self._wake_w is not None:
+                try: os.write(self._wake_w, b"\0")
+                except BlockingIOError: pass    # a wake is already pending
 
     def _reply(self, text):
         if self.faults.drop_reply_every:
@@ -347,9 +380,11 @@ class OpenPortSim:
           * a message that fit one CAN frame is a single END frame, with no
             announcement.
 
-        MODELLED, because no capture shows it: how a payload longer than one
-        wire frame is chunked, the shape of a transmit echo, and the K-line
-        layout (`Wire.kline_layout`), which follows three independent drivers.
+        Measured since (PROTOCOL.md 7.6, 7.7): long CAN/ISO15765 payloads come in
+        70-byte chunks, and the echo is `_loopback_echo`. MODELLED for frames
+        received from an ECU, because no capture shows one: the K-line layout
+        (`Wire.kline_layout`), which follows three independent drivers and
+        matches the cable's own K-line echoes (PROTOCOL.md 7.9).
         """
         lb = STS_LOOPBACK if loopback else 0
         payload = bytes(payload)
@@ -369,6 +404,19 @@ class OpenPortSim:
         for chunk in _split(data, MAX_FRAME_PAYLOAD if uniform else 254):
             self._raw_frame(ch, lb, (ts + chunk) if uniform else chunk)
         self._raw_frame(ch, STS_END | lb, ts)
+
+    def _loopback_echo(self, ch, payload):
+        """LOOPBACK's echo of one transmit. CAN and ISO15765 alike: a 0x20 frame
+        of four zero bytes on raw CAN channel 5 (PROTOCOL.md section 7.7;
+        measured on raw CAN 2026-09-16, on ISO15765 against the bench ECU
+        2026-09-24, where the flow-control frames the cable sent were echoed
+        too, id and data intact; this simulator sends none). K-line follows
+        `Wire.echo_shape`, whose default mirror_rx is what the cable sent on
+        the bench (2026-09-24, PROTOCOL.md 7.9)."""
+        if ch in (5, 6):
+            self._raw_frame(5, STS_LOOPBACK, struct.pack(">I", self._ts()) + b"\0\0\0\0")
+        else:
+            self.send_message(ch, payload, loopback=True)
 
     def _tx_indication(self, ch, payload):
         if ch in KLINE_PROTOCOLS:
@@ -399,6 +447,7 @@ class OpenPortSim:
         if verb in ("a", "z"):
             # Both also switch every voltage output off (measured 2026-09-16).
             self.channels.clear()
+            self.next_filter_id = 0
             READABLE_PINS[12] = 0
             READABLE_PINS[17] = VADJ_IDLE_MV
             return self._ok()
@@ -412,11 +461,11 @@ class OpenPortSim:
         if verb == "s":  return self._cmd_set_config(rest)
         if verb == "f":  return self._cmd_filter(rest, payload)
         if verb == "k":  return self._cmd_stop_filter(rest)
-        if verb == "l":  return self._ok()
+        if verb == "l":  return self._cmd_clear_periodic(rest)
         if verb == "t":  return self._cmd_transmit(rest, payload)
         if verb == "y":  return self._cmd_init(rest, payload, five_baud=False)
         if verb == "w":  return self._cmd_init(rest, payload, five_baud=True)
-        if verb == "p":  return self._cmd_periodic_start(rest, payload)
+        if verb == "p":  return self._cmd_pin_verb_p(rest, payload)
         if verb == "m":  return self._cmd_periodic_vendor(rest, payload)
         if verb == "n":  return self._cmd_periodic_stop(rest)
         if self.wire.answer_unknown:
@@ -531,11 +580,15 @@ class OpenPortSim:
         try: ftype, _txf, each = int(args[0]), int(args[1]), int(args[2])
         except ValueError: return self._err(ERR_FAILED)
         need = {1: 2, 2: 2, 3: 3}.get(ftype, 0)
-        if need == 0 or len(payload) != need * each:
+        if need == 0:                   # types 0 and 4, measured 2026-09-24
+            return self._err(ERR_INVALID_FILTER_ID)
+        if len(payload) != need * each:
             return self._err(ERR_INVALID_MSG)
         msgs = [payload[i * each:(i + 1) * each] for i in range(need)]
-        fid = c.next_filter_id
-        c.next_filter_id += 1
+        if len(c.filters) >= 10:        # the eleventh on a channel, measured 2026-09-24
+            return self._err(12)
+        fid = self.next_filter_id
+        self.next_filter_id += 1
         c.filters[fid] = (ftype, *msgs) if need == 3 else (ftype, msgs[0], msgs[1], None)
         self._reply(self._with_seq(f"arf{ch} {fid}") if self._seq is not None else f"arf{ch} {fid} 0\r\n")
 
@@ -546,6 +599,9 @@ class OpenPortSim:
         if c is None: return self._err(ERR_FAILED)
         try: fid = int(args[0])
         except ValueError: return self._err(ERR_FAILED)
+        if fid == -1:                 # every filter on the channel, measured 2026-09-24
+            c.filters.clear()
+            return self._ok()
         if fid not in c.filters: return self._err(ERR_INVALID_FILTER_ID)
         del c.filters[fid]
         self._ok()
@@ -587,7 +643,7 @@ class OpenPortSim:
         except ValueError: txflags = 0
 
         self.tx_count += 1
-        self.tx_times.append(time.monotonic())
+        self.tx_log.append(Transmit(time.monotonic(), ch, bytes(payload), False))
 
         # A short, unpadded diagnostic frame is invisible to a conforming ECU.
         # The transmit itself still succeeds: the frame reaches the bus, nothing
@@ -612,7 +668,7 @@ class OpenPortSim:
 
         # Loopback echo of what we transmitted, then the ECU's answer.
         if c.config.get(3):                       # LOOPBACK enabled
-            self.send_message(ch, payload, loopback=True)
+            self._loopback_echo(ch, payload)
         self._ok()
         if self.wire.tx_done:
             self._tx_indication(ch, payload)
@@ -721,7 +777,7 @@ class OpenPortSim:
         if resp is not None:
             threading.Timer(0.01, lambda: self.send_message(ch, resp)).start()
 
-    def _cmd_periodic_start(self, rest, payload):
+    def _cmd_pin_verb_p(self, rest, payload):
         """`atp <pin> <value>`: a pin verb sharing `atv`'s argument shape, not
         a periodic message. Measured 2026-09-13 with the cable: every
         (pin, value) tried answers `are 10`, except value 0 which answers
@@ -735,23 +791,55 @@ class OpenPortSim:
 
     def _cmd_periodic_vendor(self, rest, payload):
         """`atm<ch> <interval_us> 0 <txflags> <len> <seq>` + payload, the
-        periodic-message command Tactrix's DLL sends. Measured on the cable
-        2026-09-13: `arm<ch> <id> <seq>`, ids from 0; `atn<ch> <id>` stops it,
-        `are 13` for an unknown id. The transmits themselves are not modelled."""
+        periodic-message command Tactrix's DLL and this driver send. Measured
+        on the cable (PROTOCOL.md section 10): `arm<ch> <id> <seq>`, ids from
+        0; ten per channel, the eleventh `are 12`; `atn<ch> <id>` stops it,
+        `are 13` for an unknown id; the transmits keep their interval, produce
+        no transmit indication, and stop on `atc`/`ata`/`atz`."""
         ch, args = self._split_ch(rest)
         c = self.channels.get(ch)
         if c is None or len(args) < 4:
             return self._err(ERR_FAILED)
         try:
-            interval_us, length = int(args[0]), int(args[3])
+            interval_us, txflags, length = int(args[0]), int(args[2]), int(args[3])
         except ValueError:
             return self._err(ERR_FAILED)
         if length != len(payload):
             return self._err(ERR_INVALID_MSG)
-        pid = c.next_periodic_id
-        c.next_periodic_id += 1
-        c.periodic[pid] = (interval_us / 1000.0, bytes(payload))
+        if len(c.periodic) >= 10:
+            return self._err(12)
+        pid = self.next_periodic_id
+        self.next_periodic_id += 1
+        c.periodic[pid] = (interval_us / 1e6, bytes(payload), txflags)
+        threading.Thread(target=self._periodic_run, args=(ch, c, pid), daemon=True).start()
         self._reply(self._with_seq(f"arm{ch} {pid}"))
+
+    def _periodic_run(self, ch, c, pid):
+        while not self.closed and self.channels.get(ch) is c:
+            entry = c.periodic.get(pid)
+            if entry is None:
+                break
+            interval, payload, txflags = entry
+            time.sleep(interval)
+            if self.channels.get(ch) is not c or pid not in c.periodic:
+                break
+            self.tx_count += 1
+            self.tx_log.append(Transmit(time.monotonic(), ch, bytes(payload), True))
+            if c.config.get(3):                       # LOOPBACK enabled
+                self._loopback_echo(ch, payload)
+            resp = self._ecu_response(ch, payload)
+            if resp is not None:
+                self.send_message(ch, resp)
+
+    def _cmd_clear_periodic(self, rest):
+        """`atl<ch>`: stops every periodic message on the channel; `atn` of an
+        old id then answers `are 13`. The vendor DLL's CLEAR_PERIODIC_MSGS,
+        measured on the cable 2026-09-24. Without a channel digit, `aro`."""
+        ch, _ = self._split_ch(rest)
+        c = self.channels.get(ch) if ch is not None else None
+        if c is not None:
+            c.periodic.clear()
+        self._ok()
 
     def _cmd_periodic_stop(self, rest):
         ch, args = self._split_ch(rest)
@@ -768,7 +856,10 @@ class OpenPortSim:
     def serve(self, master_fd, stop_evt):
         line, pend, want = b"", b"", 0
         while not stop_evt.is_set() and not self.closed:
-            r, w, _ = select.select([master_fd], [master_fd], [], 0.02)
+            r, _, _ = select.select([master_fd, self._wake_r], [], [], 0.02)
+            if self._wake_r in r:
+                try: os.read(self._wake_r, 4096)
+                except BlockingIOError: pass
             if master_fd in r:
                 try: data = os.read(master_fd, 4096)
                 except OSError: break
@@ -796,6 +887,10 @@ class OpenPortSim:
                 except OSError: break
         try: os.close(master_fd)
         except OSError: pass
+        with self._lock:
+            os.close(self._wake_r)
+            os.close(self._wake_w)
+            self._wake_w = None
 
     @staticmethod
     def _declared_payload(line):

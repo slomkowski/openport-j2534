@@ -1,7 +1,7 @@
 # openport-j2534 — build, test and install.
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-VERSION      := 0.1.2
+VERSION      := 0.4.2
 LIBNAME      := libj2534
 UNAME_S      := $(shell uname -s)
 UNAME_M      := $(shell uname -m)
@@ -21,13 +21,20 @@ ifeq ($(strip $(LIBUSB_LIBS)),)
 $(error libusb-1.0 not found by $(PKG_CONFIG). Install it: brew install libusb)
 endif
 
+# A program linked against this checkout finds the library through its rpath,
+# so it runs the checkout's build, not an installed one; install gives the
+# installed copy its own path.
 ifeq ($(UNAME_S),Darwin)
   SHLIB_EXT  := dylib
-  SHLIB_FLAG := -dynamiclib -install_name $(LIBDIR)/$(LIBNAME).dylib
+  SHLIB_FLAG := -dynamiclib -install_name @rpath/$(LIBNAME).dylib
+  INSTALL_ID  = install_name_tool -id $(LIBDIR)/$(SHLIB) $(DESTDIR)$(LIBDIR)/$(SHLIB)
+  PLATFORM_LIBS := -framework IOKit -framework CoreFoundation
 else
   SHLIB_EXT  := so
   SHLIB_FLAG := -shared -Wl,-soname,$(LIBNAME).so
+  INSTALL_ID  = true
 endif
+IN_TREE := -L. -lj2534 -Wl,-rpath,$(CURDIR)
 
 # ARCHS lets CI build a fat binary: make ARCHS="arm64 x86_64"
 ARCHS      ?=
@@ -39,7 +46,7 @@ WARNINGS := -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion \
 CFLAGS   ?= -O2 -g
 CPPFLAGS += -Iinclude -Isrc -std=c11 -DOPENPORT_VERSION='"$(VERSION)"' \
             -D_POSIX_C_SOURCE=200809L $(LIBUSB_CFLAGS)
-LDLIBS   += $(LIBUSB_LIBS) -lpthread
+LDLIBS   += $(LIBUSB_LIBS) $(PLATFORM_LIBS) -lpthread
 
 SHLIB    := $(LIBNAME).$(SHLIB_EXT)
 SRCS     := src/op_proto.c src/op_log.c src/op_error.c src/op_usb.c \
@@ -56,9 +63,15 @@ TEST_BIN  := tests/run_tests
 all: $(SHLIB) probe
 
 %.o: %.c
-	$(CC) $(ARCH_FLAGS) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -fPIC -c $< -o $@
+	$(CC) $(ARCH_FLAGS) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -MMD -MP -fPIC -c $< -o $@
 
-$(SHLIB): $(OBJS)
+# Rebuild an object when a header it includes changes: a struct edited in
+# op_device.h otherwise links old and new layouts into one library. The
+# Makefile holds VERSION, which op_j2534.o reports.
+-include $(OBJS:.o=.d)
+$(OBJS): Makefile
+
+$(SHLIB): $(OBJS) Makefile
 	$(CC) $(ARCH_FLAGS) $(SHLIB_FLAG) $(OBJS) $(LDLIBS) -o $@
 
 probe: tools/op_probe
@@ -78,6 +91,7 @@ install: $(SHLIB) probe
 	install -d $(DESTDIR)$(LIBDIR) $(DESTDIR)$(INCLUDEDIR)/j2534 $(DESTDIR)$(PCDIR) $(DESTDIR)$(BINDIR)
 	install -m 644 include/j2534/j2534.h $(DESTDIR)$(INCLUDEDIR)/j2534/
 	install -m 755 $(SHLIB) $(DESTDIR)$(LIBDIR)/
+	$(INSTALL_ID)
 	install -m 755 tools/op_probe $(DESTDIR)$(BINDIR)/
 	sed -e 's|@PREFIX@|$(PREFIX)|g' -e 's|@LIBDIR@|$(LIBDIR)|g' \
 	    -e 's|@INCLUDEDIR@|$(INCLUDEDIR)|g' -e 's|@VERSION@|$(VERSION)|g' \
@@ -89,37 +103,38 @@ uninstall:
 	      $(DESTDIR)$(PCDIR)/openport-j2534.pc
 
 clean:
-	rm -f $(OBJS) $(SHLIB) $(TEST_BIN) tools/op_probe examples/op_smoke examples/op_kline examples/op_iso15765
+	rm -f $(OBJS) $(OBJS:.o=.d) $(SHLIB) $(TEST_BIN) tools/op_probe examples/op_smoke examples/op_kline examples/op_iso15765
 	rm -rf *.dSYM tests/*.dSYM tools/*.dSYM
 
 smoke: examples/op_smoke
 examples/op_smoke: examples/op_smoke.c $(SHLIB)
 	$(CC) $(ARCH_FLAGS) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $< \
-	      -L. -lj2534 $(LDLIBS) -o $@
+	      $(IN_TREE) $(LDLIBS) -o $@
 
 kline: examples/op_kline
 examples/op_kline: examples/op_kline.c $(SHLIB)
 	$(CC) $(ARCH_FLAGS) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $< \
-	      -L. -lj2534 $(LDLIBS) -o $@
+	      $(IN_TREE) $(LDLIBS) -o $@
 
 iso15765: examples/op_iso15765
 examples/op_iso15765: examples/op_iso15765.c $(SHLIB)
 	$(CC) $(ARCH_FLAGS) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $< \
-	      -L. -lj2534 $(LDLIBS) -o $@
+	      $(IN_TREE) $(LDLIBS) -o $@
 
 # ---- differential harness -------------------------------------------------
 # Path to the reference libj2534.dylib to compare against: make differential OLD_DRIVER=...
 OLD_DRIVER ?=
 
-diff-tools: tools/usbtap.dylib tests/differential/diff_runner
-# The tap is injected into the runner, so both must be the same slice.
-# macOS defaults some executables to arm64e; pin both to arm64. -arch is a
-# Clang/Darwin spelling, and elsewhere there is one slice to pick from, so
-# the sanitize and fuzz targets that also carry this flag stay buildable.
+# The tap is injected into the runner, so both must be the same slice; macOS
+# defaults some executables to arm64e. -arch is a Darwin flag, and the
+# sanitizer and fuzz targets below carry it too, so elsewhere it stays empty.
 ifeq ($(UNAME_S),Darwin)
-  DIFF_ARCH ?= -arch $(UNAME_M)
+DIFF_ARCH ?= -arch $(UNAME_M)
+diff-tools: tools/usbtap.dylib tests/differential/diff_runner
 else
-  DIFF_ARCH ?=
+DIFF_ARCH ?=
+diff-tools:
+	@echo "diff-tools: usbtap is a DYLD_INSERT_LIBRARIES interposer and needs macOS" >&2; exit 1
 endif
 tools/usbtap.dylib: tools/usbtap/usbtap.c
 	$(CC) $(DIFF_ARCH) -dynamiclib $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $< \
@@ -136,6 +151,8 @@ differential: diff-tools $(SHLIB)
 #   make ab-official                       # both drivers against the simulator
 #   make ab-official-cable CABLE=/dev/cu.usbmodemXXXX
 #   make ab-official AB_ARGS="-- open bench --cycles 50"
+#   make ab-official AB_ARGS="-- sweep"    # every parameter once, wire compared per step
+#   make ab-official AB_ARGS="-- edge"     # values J2534 forbids; on a cable run it alone, last
 AB_ARGS ?=
 ab-official-image:
 	docker build --label "ab.context=$$(cat tools/ab-official/Dockerfile tools/ab-official/iface.reg | shasum -a 256 | cut -c1-16)" -t openport-ab-official tools/ab-official

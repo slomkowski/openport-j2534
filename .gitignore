@@ -20,3 +20,4 @@ tools/ab-official/j2534_trace.exe
 *.iws
 
 car-session-*
+*.d

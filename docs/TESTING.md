@@ -1,218 +1,182 @@
-# Testing without a vehicle
+# Testing
 
-The goal is not to approximate on-car testing. It is to be **better** than it,
-because a working vehicle is the weakest test target available: unrepeatable,
-untimed, and incapable of misbehaving on request.
+Most of the test suite needs no hardware. This runs all of it, on macOS or
+Linux:
 
-## What a car actually provides
+```bash
+make check-all
+```
 
-Exactly one thing a bench does not: **a second CAN node that acknowledges a
-frame**. A lone CAN controller cannot acknowledge its own transmission — the
-ACK slot must be driven by a different node — so it retransmits, then goes
-error-passive. That is why every transmit on a one-cable bench returns
-`ERR_TIMEOUT`, and it cascades: no successful transmit means no loopback
-frame, no ECU reply, no received message, no multi-frame reassembly.
+## Commands
 
-Everything else a car offers, a bench does better. So the strategy is: replace
-the ACK peer, and beat the car everywhere else.
+| Command | What it runs | Needs |
+|---|---|---|
+| `make test` | Unit tests and vehicle recordings | nothing |
+| `make sanitize` / `make sanitize-thread` | The unit tests under ASAN and UBSAN / under TSAN | nothing |
+| `make fuzz` / `make fuzz-deep` | The reply parser, 300,000 / 4 × 1,500,000 fuzz iterations | nothing |
+| `make sim` | Scenarios against a simulated cable | Python 3 |
+| `make check-all` | `make test`, both sanitizer runs, `make fuzz` and `make sim` | nothing |
+| `make ab-official AB_DLL=…` | Tactrix's DLL and this driver, side by side, on the simulator | Apple Silicon Mac, Docker, mingw-w64, the DLL |
+| `make ab-official-cable AB_DLL=… CABLE=…` | The same on the cable | the above, and the cable |
+| `make differential OLD_DRIVER=…` | This driver and the one it replaced | macOS; add `DIFF_ARGS=--hardware` and the cable for the full run |
+| `./examples/op_smoke` | Open, read versions and voltages, close (after `make smoke`) | the cable |
+| `tools/car/car-session.sh` | A read-only vehicle session | a vehicle |
+
+To run one simulator scenario, or the simulator on its own:
+
+```bash
+# on Linux: OPENPORT_LIB=$PWD/libj2534.so first
+python3 tests/sim/run_scenarios.py s_multiframe
+# prints the pty to point OPENPORT_DEVICE at
+python3 tests/sim/openport_sim.py --verbose
+```
+
+## Why a simulator
+
+A single cable on a desk cannot test much. CAN needs a second node to
+acknowledge every frame; without one, every transmit fails with
+`ERR_TIMEOUT`, and nothing that follows a successful transmit can be reached:
+no reply, no received message, no multi-frame reassembly.
+
+The simulator supplies that second node at the protocol level, and more: it can
+also misbehave on request, which a working car cannot. For real bus timing,
+the bench ECU of [PROTOCOL.md §10](PROTOCOL.md) plays the second node.
 
 ## The layers
 
-| Layer | Hardware | What only this layer catches |
+| Layer | Needs | What only this layer catches |
 |---|---|---|
-| 1. Sanitizers | none | Data races, UB, memory errors |
-| 2. Fuzzing | none | Malformed, truncated and desynchronised streams |
-| 3. Unit tests over a mock transport | none | Entry-point semantics, error mapping |
-| 3a. Golden traces (`test_golden.c`) | none | Frame sequences a vehicle actually sent, judged by a real consumer's rule |
-| 4. Protocol simulator | none | Successful transmit, receive, reassembly, fault injection |
-| 4a. A real consumer's acceptance rule against the simulator (`s_consumer_rule`) | none | What a consuming application keeps from `PassThruReadMsgs`, end to end |
-| 4b. A reflash tool against a scripted bootloader (`--ecu-model`, see `AB-OFFICIAL.md`) | none | The write path: session, unlock, driver upload, erase, page transfers, read-back verify |
-| 5. Conformance vs known-good implementations | none | Semantic divergence from the standard |
-| 5b. A/B against the vendor's Windows DLL | Docker | What Tactrix's own consumer sends and accepts; the firmware dialect |
-| 6. Differential vs the prior driver | cable | Behavioural equivalence on real hardware |
-| 7. Two-node bench | cable + peer | The ACK peer, real bus timing |
-| 8. Vehicle | car | Confirmation only |
+| 1. Sanitizers | nothing | Data races, undefined behaviour, memory errors |
+| 2. Fuzzing | nothing | Malformed, truncated and out-of-step input from the cable |
+| 3. Unit tests and vehicle recordings | nothing | What each call returns; frame sequences real vehicles sent |
+| 4. Simulator | nothing | Successful transmits, replies, reassembly, faults on demand |
+| 5. Comparison with other implementations | nothing | Differences from the standard |
+| 6. Tactrix's DLL, side by side | Docker | What Tactrix's own driver sends and accepts |
+| 7. The replaced driver, side by side | the cable | Behaviour on real hardware |
+| 8. Bench ECU | cable and ECU | A real second node and real timing |
+| 9. Vehicle | a vehicle | Confirmation |
 
-Layers 1–5 need no hardware whatsoever and run in CI.
+### 1. Sanitizers
 
----
+TSAN found three data races that the 438 unit checks passing at the time did
+not. All three came from `volatile` used where an atomic was needed: `volatile`
+restrains the compiler but says nothing about memory ordering between threads.
+The driver runs a reader thread beside the application's own threads, so this
+kind of bug is real, and functional tests do not see it.
 
-## 1. Sanitizers
+### 2. Fuzzing
 
-```bash
-make sanitize        # ASAN + UBSAN
-make sanitize-thread # TSAN
-```
-
-This is not box-ticking. TSAN found **three data races that 438 passing unit
-tests did not**, all from using `volatile` where an atomic was required:
-`volatile` constrains the compiler but says nothing about inter-thread memory
-ordering. The driver has a reader thread and a periodic scheduler thread, so
-this class of bug is live and invisible to functional testing.
-
-## 2. Fuzzing
-
-```bash
-make fuzz            # 300k iterations, ASAN + UBSAN
-make fuzz-deep       # 1.5M iterations across four seeds
-```
-
-`op_proto.c` is pure — no I/O, no globals, no allocation — so it fuzzes at
-millions of executions per minute. The target asserts the invariants a caller
-depends on: never read past the buffer, always either consume bytes or report
-INCOMPLETE (so a reader loop terminates), and keep every returned pointer
+The reply parser, `src/op_proto.c`, has no I/O, globals or allocation, so it
+runs millions of inputs a minute. The fuzz target checks that it never reads
+past its buffer, that every call either consumes bytes or reports that it needs
+more (so a reader loop cannot spin), and that every pointer it returns stays
 inside the input.
 
-A vehicle only ever produces well-formed frames. A wedged cable, a
-desynchronised stream and a partially-read USB packet produce exactly what this
-explores, which is why it is stronger evidence about the parser than driving.
+A vehicle only sends well-formed frames. A wedged cable, a stream that has lost
+its place, or a partly read USB packet produce the malformed input this layer
+explores.
 
-Apple's clang ships no libFuzzer, so `tests/fuzz/fuzz_main.c` provides a
-deterministic mutation driver calling the same `LLVMFuzzerTestOneInput` entry
-point. libFuzzer is used where available; the target is identical either way. A
-fuzzing layer that only runs on machines with Homebrew LLVM is a fuzzing layer
-that does not run.
+Apple's clang ships without libFuzzer, so `tests/fuzz/fuzz_main.c` is a small
+deterministic mutation driver around the same `LLVMFuzzerTestOneInput` entry
+point; the Makefile uses it everywhere. The target can also be linked with
+libFuzzer where that is available.
 
-## 3. Unit tests
+### 3. Unit tests and vehicle recordings
 
-```bash
-make test            # 438 checks, no cable
-```
+A mock transport replaces the cable (`op_device_set_factory`), so everything
+above the byte pipe is the real code. `tests/unit/test_golden.c` replays
+exchanges recorded on a 2012 VW Caddy: a VIN reply (with the VIN replaced), a
+raw CAN exchange and a 29-bit frame. A fixture taken from a recording cannot
+agree with the code merely because it was written from the code.
 
-A mock transport is injected through `op_device_set_factory`, so everything
-above the byte pipe is the real code.
+### 4. The simulator
 
-## 4. The protocol simulator — the centrepiece
+`tests/sim/openport_sim.py` is a simulated OpenPort 2.0 behind a pty. Setting
+`OPENPORT_DEVICE` to that pty points the real library at it, loaded as an
+application loads it; only the transport differs.
 
-```bash
-make sim             # 50 scenario checks, no cable
-python3 tests/sim/run_scenarios.py s_multiframe   # one scenario
-python3 tests/sim/openport_sim.py --verbose       # standalone, prints its pty
-```
+Everything it answers was measured on a cable (firmware 1.17.4877) and is
+written down in [PROTOCOL.md](PROTOCOL.md): command replies, receive framing,
+the 70-byte chunking of long replies, the loopback echo. What was never
+observed is marked `MODELLED` in the source: the K-line frame layout and init
+replies, the configuration sets of channels 3, 5 and 7–9, and the VW TP2.0
+module.
 
-`tests/sim/openport_sim.py` is a simulated OpenPort 2.0 speaking the wire
-protocol behind a pty. `OPENPORT_DEVICE=<pty>` points the **shipped dylib** at
-it, so the library under test is the real one, loaded as an application loads
-it; only the transport differs. Reassembly, reply matching, filters, timeouts
-and the entry points are all the real code on the real path.
+Scenarios a car cannot provide:
 
-**Fidelity is anchored, not assumed.** Every command response in the simulator
-was measured against a real cable (firmware 1.17.4877) and is recorded in
-`docs/PROTOCOL.md`. Anything the simulator does that the cable was never
-observed doing is marked `MODELLED` in its source.
-
-What the simulator reaches that a one-cable bench cannot:
-
-- a transmit that succeeds, because there is a peer to acknowledge it
-- a received message with real payload
-- multi-frame reassembly (a 600-byte response arriving as one message)
-- `TX_MSG_TYPE` on a loopback echo
-
-What it reaches that a **vehicle** cannot, because a working car never
-misbehaves on demand:
-
-| Scenario | What it proves |
+| Scenario | Checks |
 |---|---|
-| `s_backlog` | Seven stale replies queued at open — the real condition that once made this driver read a firmware version as the answer to a battery query |
-| `s_dropped_reply` | The device swallows every 4th reply; no later result may be shifted by one |
-| `s_no_ack` | Bench conditions: `ERR_TIMEOUT`, and **no fabricated messages** |
-| `s_disconnect` | Cable vanishes mid-session: fails promptly, never hangs |
-| `s_truncated` | Frames cut in half: no crash, no message with an impossible length |
-| `s_garbage` | Noise before every reply: reports a *protocol* failure, not "device not connected" |
+| `s_backlog` | Seven stale replies waiting at open. This once made the driver report a firmware version as a battery voltage. |
+| `s_dropped_reply` | The cable drops every fourth reply; no later result may shift by one. |
+| `s_no_ack` | No second node: `ERR_TIMEOUT`, and no invented messages. |
+| `s_disconnect` | The cable disappears mid-session: the driver fails promptly and does not hang. |
+| `s_truncated` | Frames cut in half: no crash, no message with an impossible length. |
+| `s_garbage` | Noise before every reply: reported as a protocol error, not as "device not connected". |
 
-The last one is a bug this layer found: the driver reported
-`ERR_DEVICE_NOT_CONNECTED` for a device that was plainly connected but not
-answering coherently — sending the user to check cables instead of the link.
+The rest cover the normal path (`s_happy_path`, `s_multiframe`, `s_loopback`,
+`s_periodic_keepalive`), a real application's rule for accepting messages
+(`s_consumer_rule`), TP2.0 in the capture tool (`s_tp20`,
+`s_tp20_silent_module`), padding (`s_frame_pad`, `s_capture_tool_pads`) and
+the candidate chunk layouts (`s_chunking_models`).
 
-### Why none of this caught the receive-framing bug, and what changed
+### 5. Comparison with other implementations
 
-The driver shipped treating a START frame as the first chunk of a message's
-data. On a vehicle the START frame carries only the CAN id; the data comes
-later and repeats the id. Every segmented response was therefore delivered
-with the id twice and `START_OF_MESSAGE` set, and the consumer discarded it.
+Behaviour is checked against the J2534-1 text and against open-source J2534
+implementations, since matching one earlier driver bug for bug is not the goal.
+Results: [DIFFERENTIAL.md](DIFFERENTIAL.md).
 
-Every layer above passed. Each one failed to see it for a stated reason:
+### 6. Tactrix's DLL, side by side
 
-| Layer | Why it was blind |
-|---|---|
-| Unit tests | The receive fixtures were written from the same model as the code. A test derived from the implementation's own assumptions confirms the assumptions |
-| Simulator | `send_message` was that model in Python, marked `MODELLED` in the docstring but relied on as if measured. The check "fidelity is anchored" was true of command replies and never of receive frames |
-| Fuzzing, sanitizers | They find crashes and races, not a wrong but self-consistent interpretation |
-| Differential | The bench has no bus, so neither driver ever received a frame. The "drop-in replacement" run in `DIFFERENTIAL.md` compared two no-response outcomes |
-| `PROTOCOL.md` | §7 stated the frame layout as verified, which it was, and the *meaning* of the bits in the same table without a separate confidence mark. The one receive-side capture with real data existed in the consumer's own log directory since June and was never consulted |
+`op20pt32.dll` is the one program written against the firmware by the people
+who wrote the firmware. The harness runs it under Wine in a container on an
+Apple Silicon Mac, drives it and this library through the same sequence, and
+compares what each returned and sent. It can also replay a recording of a real
+application through both, and sweep every J2534 parameter. See
+[AB-OFFICIAL.md](AB-OFFICIAL.md).
 
-Three things now make that failure class structurally harder:
+### 7. The replaced driver, side by side
 
-1. **Golden traces come from recordings, not from code.** `test_golden.c`
-   transcribes a vehicle session and cites the file. A fixture that cannot be
-   derived from the implementation cannot agree with it by construction.
-2. **The real consumer's rule runs.** `s_consumer_rule` replicates a
-   consuming application's acceptance rule in-repo so it always runs. The
-   consumer's rule, not the driver's view of its own output, is what decides.
-3. **The simulator's receive framing is now marked measured, with the
-   unmeasured parts named** (chunking above one wire frame, echo shape), so a
-   reader can tell which behaviours a scenario actually proves.
+`make differential` runs the same sequence through this driver and the one it
+replaced, and records the USB traffic of both. macOS only: the traffic recorder
+is a `DYLD_INSERT_LIBRARIES` interposer. See [DIFFERENTIAL.md](DIFFERENTIAL.md).
 
-The general lesson is the one this project already knew for command replies
-and had not applied to frames: a claim about the wire is verified only by a
-capture from the wire.
+### 8. Bench ECU
 
-The wider search that followed found the same class of error a second time:
-the K-line frame layout had been assumed uniform with CAN, and three
-independent implementations plus the prior driver say it is not
-(`PROTOCOL.md` §7). That one is corrected from sources and marked [P] until
-`car_capture.py --kline` records it; `analyse_capture.py` is written to
-distinguish the two layouts rather than to confirm the one implemented.
+A production ECU on a bench harness acknowledges frames and answers requests,
+with real timing. Measured against it: firmware periodic messages and
+`SNIFF_MODE` (2026-09-16); long-reply chunking, the ISO 15765 loopback echo,
+multi-frame transmits and a side-by-side run of both drivers (2026-09-24).
 
-## 5. Conformance against known-good implementations
+### 9. Vehicle
 
-Semantics are cross-checked against open-source J2534 implementations and the
-SAE J2534-1 definition, since bug-compatibility with one prior driver is not
-the goal. Results and intentional divergences: `docs/DIFFERENTIAL.md`.
+[CAR-SESSION.md](CAR-SESSION.md) describes a read-only session. Its recordings
+become layer 3's fixtures.
 
-## 5b. The vendor's own driver, run here
+## The bug every layer missed
 
-```bash
-make ab-official                                   # both against the simulator
-make ab-official-cable CABLE=/dev/cu.usbmodemXXXX  # both against the cable
-```
+The driver once shipped treating the first frame of a segmented reply as data.
+On a vehicle that frame carries only the CAN id; the data follows in later
+frames that repeat the id. Every segmented reply was delivered with the id
+twice, marked as a first frame, and the application discarded it. Every layer
+passed:
 
-`op20pt32.dll` is the only consumer of the firmware written by the people who
-wrote the firmware. It runs on this Mac inside a container (box64 + Wine, no
-Windows), with its device handle spliced onto the simulator's pty or the
-cable, and the same scripted sequence drives it and `libj2534.dylib`. The
-first run found four things in one afternoon that months of cable sweeps had
-not: the command sequence-number protocol, the `atm` periodic command, the
-chunk layout of long replies, and a `tbi` fallback nobody knew existed. It can
-also replay a recording of a real application (`OPENPORT_RECORD`) through both
-drivers and compare the wire command by command, payloads included, which is
-how the reflash tool's exact traffic is checked against the vendor without an
-ECU. See `docs/AB-OFFICIAL.md`.
+- the unit tests' receive fixtures were written from the same assumption as the
+  code, so they confirmed it;
+- the simulator implemented that same assumption, marked as modelled but relied
+  on as if measured;
+- sanitizers and fuzzing find crashes, not a consistent misreading;
+- the side-by-side run had no bus, so neither driver received anything;
+- the protocol notes marked the frame layout as verified, which it was, but not
+  the meaning of its bits, which was a guess. A recording that would have shown
+  it had existed since June.
 
-## 6. Differential against the prior driver
+Three changes followed. Fixtures now come from recordings, not from the code. A
+real application's acceptance rule runs in the suite (`s_consumer_rule`). And
+the simulator names what it models, so a reader can tell which behaviour a
+scenario really checks.
 
-```bash
-make differential DIFF_ARGS=--hardware
-```
-
-See `docs/DIFFERENTIAL.md`.
-
-## 7. Two-node bench — the only thing still worth hardware
-
-The remaining gap is real bus timing and genuine ECU behaviour. It needs a
-second CAN node: a vehicle, or a bench ECU with its own CAN transceiver.
-
----
-
-## What is deliberately NOT relied on
-
-**On-car testing is confirmation, not qualification.** No claim in
-`docs/PROTOCOL.md` rests on it, and nothing in CI needs it. If the car is
-never connected, the only thing lost is confirmation that a real vehicle's
-timing matches the simulator's.
-
-## Running everything
-
-```bash
-make check-all       # unit + sanitizers + fuzz + simulator; no cable required
-```
+The same review found the K-line frame layout had been assumed to match CAN.
+Two independent sources ([PROTOCOL.md §7.9](PROTOCOL.md)) say it does not; the
+layout was corrected from them. The cable's own K-line echoes have since been
+recorded on the bench and follow it; frames received from an ECU stay
+unconfirmed until a K-line ECU answers.

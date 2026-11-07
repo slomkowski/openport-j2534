@@ -4,6 +4,7 @@
  */
 #include "op_device.h"
 #include "op_log.h"
+#include "op_time.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -11,7 +12,12 @@
 #include <sys/time.h>
 #include <time.h>
 
-static op_device g_device;
+static op_device g_device = {
+    .lock     = PTHREAD_MUTEX_INITIALIZER,
+    .cmd_lock = PTHREAD_MUTEX_INITIALIZER,
+    .reply_cv = PTHREAD_COND_INITIALIZER,
+    .rx_cv    = PTHREAD_COND_INITIALIZER,
+};
 
 op_device *op_device_get(void) { return &g_device; }
 
@@ -19,7 +25,7 @@ static op_transport_factory g_factory = op_transport_open;
 
 void op_device_set_factory(op_transport_factory f)
 {
-    g_factory = (f != NULL) ? f : op_usb_open;
+    g_factory = (f != NULL) ? f : op_transport_open;
 }
 
 long op_status_to_j2534(op_status st)
@@ -34,17 +40,9 @@ long op_status_to_j2534(op_status st)
     case OP_ERR_OVERFLOW:      return ERR_BUFFER_OVERFLOW;
     case OP_ERR_IO:            return ERR_FAILED;
     case OP_ERR_PROTOCOL:      return ERR_FAILED;
+    case OP_ERR_STALLED:       return ERR_DEVICE_NOT_CONNECTED;
     default:                   return ERR_FAILED;
     }
-}
-
-static void deadline_in(struct timespec *ts, unsigned ms)
-{
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    ts->tv_sec  = tv.tv_sec + (time_t)(ms / 1000u);
-    ts->tv_nsec = (long)tv.tv_usec * 1000L + (long)(ms % 1000u) * 1000000L;
-    if (ts->tv_nsec >= 1000000000L) { ts->tv_sec++; ts->tv_nsec -= 1000000000L; }
 }
 
 /* ---- reassembly --------------------------------------------------------- */
@@ -133,162 +131,142 @@ static void queue_push(op_channel *c, const PASSTHRU_MSG *m)
 }
 
 /*
- * Fold one wire frame into the channel's queue.
- *
- * The status byte is a bitfield (START, END, LOOPBACK, TX_IND). What the bits
- * mean was measured on a vehicle, not inferred, and the measurement
- * contradicts the obvious reading. Recorded in PROTOCOL.md section 7 from a
- * vehicle session of 2026-06-17:
- *
- *   - A START frame without END carries the CAN id ONLY. It is an indication
- *     that a segmented message has begun, not the first chunk of its data.
- *     The data arrives later, in END-terminated frames that repeat the id.
- *   - A single-frame message arrives as one END frame. No START precedes it.
- *   - A TX_IND frame carries the CAN id only and means "transmitted".
- *
- * So a START-only frame and a TX_IND frame are each delivered as their own
- * J2534 indication message and never merged with data. Merging was the bug:
- * it produced a message with the CAN id twice and START_OF_MESSAGE set, which
- * every J2534 consumer discards as a first-frame marker.
+ * Queue one frame as its own message. Indications (J2534-1 section 8.6) report
+ * ExtraDataIndex zero; a whole message reports ExtraDataIndex = DataSize.
  */
-static void indicate(op_device *d, op_channel *c, const op_reply *r, J_U32 status,
-                     int is_indication, int keep_data)
+static void queue_frame(op_device *d, op_channel *c, J_U32 protocol, const op_reply *r,
+                        J_U32 status, int is_indication, int keep_data)
 {
     PASSTHRU_MSG ind;
     size_t take = keep_data ? r->data_len : 0;
 
     memset(&ind, 0, sizeof ind);
-    ind.ProtocolID = c->protocol;
+    ind.ProtocolID = protocol;
     ind.Timestamp = r->timestamp_us;
     ind.RxStatus = status;
     if (take > sizeof ind.Data) take = sizeof ind.Data;
     if (take > 0 && r->data != NULL) memcpy(ind.Data, r->data, take);
     ind.DataSize = (J_U32)take;
-    /*
-     * An indication reports zero here; an ordinary message reports DataSize.
-     * J2534-1 A.1.5.2 spells the first out for the ISO15765 first-frame
-     * indication — DataLength four, ExtraDataIndex zero. The "equal to
-     * DataLength" rule means "no extra bytes follow" and belongs to real
-     * messages, which is what a raw CAN frame delivered through here is.
-     */
     ind.ExtraDataIndex = is_indication ? 0 : ind.DataSize;
     queue_push(c, &ind);
     pthread_cond_broadcast(&d->rx_cv);
 }
 
+static void indicate(op_device *d, op_channel *c, const op_reply *r, J_U32 status,
+                     int is_indication, int keep_data)
+{
+    queue_frame(d, c, c->protocol, r, status, is_indication, keep_data);
+}
+
+/*
+ * Fold one wire frame into the channel's queue. The frame shapes are the
+ * measured ones (PROTOCOL.md section 7): a START frame without END announces
+ * a segmented message and carries the CAN id only; the data follows in
+ * END-terminated frames that carry the id again; a message that fit one CAN
+ * frame is a single END frame; raw CAN frames carry neither bit.
+ */
 static void absorb_frame(op_device *d, const op_reply *r)
 {
     op_channel *c;
     PASSTHRU_MSG *p;
-    size_t room, take, skip;
+    J_U32 base, wide = 0, ext = 0;
+    size_t room, take, skip = 0;
     int loopback;
-    J_U32 wide;
 
     if (r->channel >= OP_MAX_CHANNELS) return;
     c = &d->ch[r->channel];
-
-    if (!c->open) return;
-
-    loopback = (r->status & OP_STS_LOOPBACK) != 0;
-    /* The device marks a 29-bit identifier in the status byte; J2534 carries
-     * that to the application as a RxStatus bit. */
-    wide = (r->status & OP_STS_29BIT) ? CAN_29BIT_ID : 0;
-
-    if (r->status & OP_STS_TX_IND) {
-        /*
-         * A TxDone carries no data. The device sends the CAN id with it and
-         * this driver used to pass that on, but J2534 Table 13 is explicit
-         * that DataLength is zero, no vendor sample reads the field, and this
-         * driver serialises commands — one transmit is in flight at a time —
-         * so there is never any ambiguity about which transmit completed. The
-         * id is still in the log for anyone debugging the wire.
-         */
-        if (c->quiet_tx) {
-            op_logf("channel %u: transmit indication for a periodic message, dropped "
-                    "(the firmware's periodic facility produces none)", r->channel);
-            return;
-        }
-        op_logf("channel %u: transmit indication for %s", r->channel,
-                r->data_len >= 4 ? "the frame just sent" : "a transmit");
-        indicate(d, c, r, TX_MSG_TYPE | TX_DONE | wide, 1, 0);
+    if (!c->open) {
+        /* With LOOPBACK on an ISO15765 channel the firmware reports the echoes
+         * on raw CAN channel 5: the frames the cable put on the bus, a
+         * single-frame request as four zero bytes (bench ECU, 2026-09-24).
+         * Tactrix's DLL delivers them to the ISO15765 channel as reported,
+         * ProtocolID CAN. While channel 5 is open they are delivered there. */
+        int can = op_protocol_channel(CAN), iso = op_protocol_channel(ISO15765);
+        if ((int)r->channel == can && (r->status & OP_STS_LOOPBACK) && d->ch[iso].open)
+            queue_frame(d, &d->ch[iso], CAN, r,
+                        TX_MSG_TYPE | ((r->status & OP_STS_29BIT) ? CAN_29BIT_ID : 0), 0, 1);
         return;
     }
 
-    /*
-     * Raw CAN carries no transport layer: one wire frame is one whole message,
-     * and the firmware marks it neither START nor END. Measured on a 2012 VW
-     * Caddy: both our own echo and the
-     * ECU's reply arrive with status 0x00. Falling through to the reassembly
-     * path below would wait for an END bit that never comes and swallow every
-     * frame — which is exactly what happened until this was measured, and why
-     * PassThruReadMsgs returned ERR_BUFFER_EMPTY on a bus that was answering.
-     * opta-j2534-rs reaches the same conclusion independently, returning each
-     * raw CAN frame as one J2534 message so a passive logger sees atomic
-     * frames rather than a reassembly stream.
-     */
-    if (op_protocol_base(c->protocol) == CAN) {
-        indicate(d, c, r, (loopback ? TX_MSG_TYPE : 0) | wide, 0, 1); /* whole message */
+    base = op_protocol_base(c->protocol);
+    loopback = (r->status & OP_STS_LOOPBACK) != 0;
+    /* Measured on CAN only; what the low nibble carries on K-line is unread. */
+    if ((base == CAN || base == ISO15765) && (r->status & OP_STS_29BIT))
+        wide = CAN_29BIT_ID;
+    if (base == ISO15765 && (r->status & OP_STS_EXT_ADDR))
+        ext = ISO15765_ADDR_TYPE;
+
+    if (r->status & OP_STS_UNKNOWN_08)
+        op_logf("channel %u: frame with status 0x%02x (bit 0x08 unmeasured; delivered)",
+                r->channel, r->status);
+
+    /* On K-line the firmware sends no transmit indication (PROTOCOL.md 7.9)
+     * and Tactrix's DLL reads a 0x10 frame there as data. */
+    if ((r->status & OP_STS_TX_IND) && (base == CAN || base == ISO15765)) {
+        /* J2534-1 section 8.6: a TxDone carries the CAN id of the message
+         * just sent, which is what the frame holds. */
+        indicate(d, c, r, TX_MSG_TYPE | TX_DONE | wide | ext, 1, 1);
+        return;
+    }
+
+    if (base == CAN) {
+        indicate(d, c, r, (loopback ? TX_MSG_TYPE : 0) | wide, 0, 1);
         return;
     }
 
     if ((r->status & OP_STS_START) && !(r->status & OP_STS_END)) {
-        /* An in-progress reassembly cannot legitimately be open here: the
-         * device announces a new message only after finishing the last. If
-         * one is open, the stream lost its END frame; drop the partial rather
-         * than glue two messages together. */
+        /* The device announces a new message only after finishing the last,
+         * so an open reassembly here lost its END frame. */
         if (c->partial_active)
             op_logf("channel %u: new message announced with %lu bytes still "
                     "unterminated; discarding them", r->channel,
                     (unsigned long)c->partial.DataSize);
         c->partial_active = 0;
+        c->ext_announced = ext != 0;
+        /* On K-line every START, a loopback one included, is a
+         * START_OF_MESSAGE indication with no data, as Tactrix's DLL delivers
+         * it (read from its code): the echo itself is the END-terminated
+         * message after it, marked TX_MSG_TYPE there. J2534-1 defines TX_DONE
+         * for ISO 15765 only, where a loopback START is the echo's TxDone. */
+        if (loopback && base != ISO15765) {
+            indicate(d, c, r, ISO15765_FIRST_FRAME, 1, 0);
+            return;
+        }
         indicate(d, c, r, (loopback ? (TX_MSG_TYPE | TX_DONE)
-                                    : ISO15765_FIRST_FRAME) | wide, 1,
-                 loopback ? 0 : 1);   /* the announcement carries the CAN id */
+                                    : ISO15765_FIRST_FRAME) | wide | ext, 1,
+                 loopback ? 0 : 1);
         return;
     }
 
     p = &c->partial;
-
     if (!c->partial_active) {
         memset(p, 0, sizeof *p);
         p->ProtocolID = c->protocol;
+        if (c->ext_announced) p->RxStatus |= ISO15765_ADDR_TYPE;
+        c->ext_announced = 0;
         c->partial_active = 1;
+    } else if (base == ISO15765) {
+        /* Every chunk after the first repeats the CAN id, 5 bytes with an
+         * extended address: the vendor DLL reassembles only that layout
+         * intact (docs/AB-OFFICIAL.md). */
+        skip = ((p->RxStatus | ext) & ISO15765_ADDR_TYPE) ? 5 : 4;
+        if (r->data_len < skip) {
+            op_logf("channel %u: continuation frame of %zu bytes carries no CAN id",
+                    r->channel, r->data_len);
+            skip = 0;
+        }
     }
 
     p->Timestamp = r->timestamp_us;
     if (loopback) p->RxStatus |= TX_MSG_TYPE;
-    p->RxStatus |= wide;
+    p->RxStatus |= wide | ext;
 
+    take = r->data_len - skip;
     room = sizeof p->Data - p->DataSize;
-    take = r->data_len;
-    skip = 0;
-
-    /*
-     * How a reply longer than one wire frame is split is the last open receive
-     * question (PROTOCOL.md §10): whether every chunk repeats the 4-byte CAN
-     * id, or only the first carries it. No ECU reached so far returns enough
-     * data to settle it, and the one segmented reply that was measured cannot
-     * discriminate — it had a single data frame, which both readings predict.
-     *
-     * Rather than bet on one, use what the message itself already tells us.
-     * The id is the first four bytes of whatever we have accumulated, so a
-     * continuation frame that begins with those same four bytes is repeating
-     * it and they are not payload. Under the repeating model this is exactly
-     * right; under the other it is a no-op unless the payload coincidentally
-     * matches the id on a frame boundary, which is logged when it happens.
-     */
-    if (p->DataSize >= 4 && take >= 4 && r->data != NULL &&
-        memcmp(r->data, p->Data, 4) == 0) {
-        skip = 4;
-        take -= 4;
-        op_logf("channel %u: continuation frame repeats the CAN id; treating "
-                "those 4 bytes as a header, not payload", r->channel);
-    }
-
     if (take > room) {
-        take = room;
         op_logf("reassembly overflow on channel %u: dropping %zu bytes",
-                r->channel, r->data_len - room);
+                r->channel, take - room);
+        take = room;
     }
     if (take > 0 && r->data != NULL) {
         memcpy(p->Data + p->DataSize, r->data + skip, take);
@@ -325,8 +303,14 @@ static void stash_reply(op_device *d, const op_reply *r)
 
     /* A numbered command accepts only the reply that echoes its number. A
      * frame carries none and is never a command reply; an `ari` carries none
-     * and only answers the unnumbered `ati`. */
-    if (d->seq_pending != 0 && r->kind != OP_REPLY_FRAME && r->kind != OP_REPLY_INIT) {
+     * and only answers the unnumbered `ati`. An init reply answers only an
+     * init: a late one must not become the next command's answer. */
+    if (r->kind == OP_REPLY_INIT && d->cmd_verb != 'y' && d->cmd_verb != 'w') {
+        op_logf("discarding init reply while command %lu (at%c) waits",
+                (unsigned long)d->seq_pending, d->cmd_verb);
+        return;
+    }
+    if (d->seq_pending != 0 && r->kind != OP_REPLY_INIT) {
         if (r->kind == OP_REPLY_INFO || r->ntail == 0) {
             op_logf("discarding unnumbered reply (kind %d) while command %lu waits",
                     (int)r->kind, (unsigned long)d->seq_pending);
@@ -360,33 +344,43 @@ static void stash_reply(op_device *d, const op_reply *r)
     }
     if (r->kind == OP_REPLY_INIT && r->data != NULL && r->data_len > 0) {
         size_t n = r->data_len;
+        /* `ary<ch> <len> [<seq>]`: Tactrix's DLL requires the number (read
+         * from its code), so a reply carrying another is stale. */
+        if (d->seq_pending != 0 && r->ntail > 0 && r->tail[r->ntail - 1] != d->seq_pending) {
+            op_logf("discarding init reply for command %lu while command %lu waits",
+                    (unsigned long)r->tail[r->ntail - 1], (unsigned long)d->seq_pending);
+            return;
+        }
         if (n > sizeof d->reply_data) n = sizeof d->reply_data;
         memcpy(d->reply_data, r->data, n);
         d->reply.data     = d->reply_data;
         d->reply.data_len = n;
-    } else if (r->kind == OP_REPLY_INIT && r->init_ntok > 0) {
+    } else if (r->kind == OP_REPLY_INIT && r->ntail > 0) {
         /* `arw<ch> <b> <b> ... [<seq>]`: the five-baud key bytes as decimal
-         * tokens. Every token is a byte except the echoed number, which is
-         * last and is not data. */
-        unsigned ntok = r->init_ntok, k;
+         * tokens, the echoed number last when there is one. Whether the
+         * firmware numbers `arw` is unmeasured: the one reply seen on a cable
+         * answered an unnumbered `atw` (PROTOCOL.md section 3), so the number
+         * is stripped only when it is there. A key byte cannot be mistaken
+         * for it: numbers start above 255 (op_device_open). */
+        unsigned ntok = r->ntail, k;
         size_t n = 0;
         if (d->seq_pending != 0) {
-            if (r->init_tok[ntok - 1] != d->seq_pending) {
+            if (r->tail[ntok - 1] == d->seq_pending) {
+                ntok--;
+            } else if (r->tail[ntok - 1] > 0xFF) {
                 op_logf("discarding init reply for command %lu while command %lu waits",
-                        (unsigned long)r->init_tok[ntok - 1],
-                        (unsigned long)d->seq_pending);
+                        (unsigned long)r->tail[ntok - 1], (unsigned long)d->seq_pending);
                 return;
             }
-            ntok--;
         }
         for (k = 0; k < ntok; k++) {
-            if (r->init_tok[k] > 0xFF) {
+            if (r->tail[k] > 0xFF) {
                 op_logf("init reply token %lu is not a byte; dropping the result",
-                        (unsigned long)r->init_tok[k]);
+                        (unsigned long)r->tail[k]);
                 n = 0;
                 break;
             }
-            d->reply_data[n++] = (uint8_t)r->init_tok[k];
+            d->reply_data[n++] = (uint8_t)r->tail[k];
         }
         d->reply.data     = n ? d->reply_data : NULL;
         d->reply.data_len = n;
@@ -437,6 +431,7 @@ static void *reader_main(void *arg)
 {
     op_device *d = (op_device *)arg;
     uint8_t tmp[1024];
+    unsigned failures = 0;
 
     while (!atomic_load(&d->reader_stop)) {
         size_t got = 0;
@@ -444,17 +439,26 @@ static void *reader_main(void *arg)
          * stop flag; data wakes it immediately regardless. */
         op_status st = op_read(&d->t, tmp, sizeof tmp, &got, 10);
 
-        if (st == OP_ERR_TIMEOUT) continue;
-        if (st == OP_ERR_NO_DEVICE) {
-            op_logf("reader: device disappeared");
+        if (st == OP_ERR_TIMEOUT) { failures = 0; continue; }
+        /* A dead pty or a stalled pipe answers every read with an error at
+         * once; fifty in a row is a lost cable, and until then the loop
+         * must not spin. */
+        if (st == OP_ERR_NO_DEVICE || (st != OP_OK && ++failures >= 50)) {
+            op_logf("reader: device %s", st == OP_ERR_NO_DEVICE
+                    ? "disappeared" : "fails every read; treating it as gone");
             pthread_mutex_lock(&d->lock);
-            /* Wake anyone blocked so they fail fast instead of hanging. */
+            d->lost = 1;
             pthread_cond_broadcast(&d->reply_cv);
             pthread_cond_broadcast(&d->rx_cv);
             pthread_mutex_unlock(&d->lock);
             break;
         }
-        if (st != OP_OK || got == 0) continue;
+        if (st != OP_OK || got == 0) {
+            struct timespec pause = { 0, 10000000L };
+            nanosleep(&pause, NULL);
+            continue;
+        }
+        failures = 0;
 
         pthread_mutex_lock(&d->lock);
         {
@@ -473,24 +477,23 @@ static void *reader_main(void *arg)
 
 
 /*
- * Bring the device to a known state.
- *
- * The device answers commands in order and echoes the sequence number a
- * command carried, so a reply is accepted only when it names the command it
- * answers (stash_reply). A stale reply left over from a previous session, a
- * seven-deep backlog after an interrupted one, or noise in the stream can
- * therefore no longer shift every subsequent answer by one: it is dropped as
- * belonging to nothing. Sync is then just a numbered reset and a numbered
- * close-all (`ata`), each of which must come back with its number.
- *
- * Runs with the reader thread already started; it is an ordinary command
- * exchange.
+ * Bring the device to a known state: a numbered reset and a numbered
+ * close-all, each answered by number. Replies are matched by sequence number
+ * (stash_reply), so whatever a previous session left in the pipe is dropped
+ * as belonging to nothing. Runs with the reader thread already started.
  */
 static op_status sync_device(op_device *d)
 {
     char line[OP_CMD_MAX];
+    op_reply r;
     int attempt;
     op_status st = OP_ERR_TIMEOUT;
+
+    /* Terminate a partial line a previous session may have left in the
+     * device's parser, as the vendor DLL does before its first command. */
+    st = op_write(&d->t, (const uint8_t *)"\r\n\r\n", 4, 200);
+    if (st == OP_ERR_STALLED) return st;
+    st = OP_ERR_TIMEOUT;
 
     for (attempt = 0; attempt < 3 && st == OP_ERR_TIMEOUT; attempt++) {
         size_t n = op_cmd_reset(line, sizeof line);
@@ -500,30 +503,25 @@ static op_status sync_device(op_device *d)
     }
     if (st == OP_OK) {
         size_t n = op_cmd_close_all(line, sizeof line);
-        st = op_device_cmd(d, line, n, NULL, 0, 1000, NULL);
+        st = op_device_cmd(d, line, n, NULL, 0, 1000, &r);
+        if (st == OP_OK && r.kind != OP_REPLY_OK) {
+            op_logf("sync: close-all answered kind %d, not aro", (int)r.kind);
+            st = OP_ERR_PROTOCOL;
+        }
     }
     if (st == OP_OK) {
         op_logf("sync: device in step after %d attempt(s)", attempt);
         return OP_OK;
     }
     if (st == OP_ERR_TIMEOUT) {
-        /* The device is present and accepting writes; it just will not
-         * answer coherently. Reporting "not connected" would send the user to
-         * check cables when the cable is fine. */
+        /* Present and accepting writes, but not answering coherently: a
+         * link problem, not a missing cable. */
         return OP_ERR_PROTOCOL;
     }
     return st;
 }
 
 /* ---- lifecycle ---------------------------------------------------------- */
-
-static void destroy_sync(op_device *d)
-{
-    pthread_mutex_destroy(&d->lock);
-    pthread_mutex_destroy(&d->cmd_lock);
-    pthread_cond_destroy(&d->reply_cv);
-    pthread_cond_destroy(&d->rx_cv);
-}
 
 op_status op_device_open(op_device *d)
 {
@@ -546,36 +544,30 @@ op_status op_device_open(op_device *d)
     d->accum_len   = 0;
     d->reply_valid = 0;
     d->cmd_waiting = 0;
+    d->lost        = 0;
     /* Start somewhere a previous session is unlikely to have reached, so a
      * reply it left in the pipe cannot carry a number this session is about
      * to wait for. */
     {
         struct timeval tv;
         gettimeofday(&tv, NULL);
-        d->seq_next = 1 + (uint32_t)((tv.tv_sec * 1000 + tv.tv_usec / 1000) % 900000);
+        d->seq_next = 256 + (uint32_t)((tv.tv_sec * 1000 + tv.tv_usec / 1000) % 900000);
     }
     d->seq_pending = 0;
     atomic_store(&d->reader_stop, 0);
     d->fw_version[0] = '\0';
 
-    pthread_mutex_init(&d->lock, NULL);
-    pthread_mutex_init(&d->cmd_lock, NULL);
-    pthread_cond_init(&d->reply_cv, NULL);
-    pthread_cond_init(&d->rx_cv, NULL);
-
     st = g_factory(&d->t);
-    if (st != OP_OK) {
-        destroy_sync(d);
-        return st;
-    }
+    if (st != OP_OK) return st;
 
     if (pthread_create(&d->reader, NULL, reader_main, d) != 0) {
         op_close(&d->t);
-        destroy_sync(d);
         return OP_ERR_IO;
     }
     d->reader_started = 1;
+    pthread_mutex_lock(&d->lock);
     d->open = 1;                    /* op_device_cmd requires it */
+    pthread_mutex_unlock(&d->lock);
 
     st = sync_device(d);
     if (st != OP_OK) {
@@ -587,16 +579,29 @@ op_status op_device_open(op_device *d)
 
 void op_device_close(op_device *d)
 {
-    if (d == NULL || !d->open) return;
+    if (d == NULL) return;
 
+    /* Closed first, under the lock, so a thread waiting in op_device_pop or
+     * cmd_exchange wakes and returns instead of sleeping on a dead device,
+     * and so that two closes cannot both tear down. */
+    pthread_mutex_lock(&d->lock);
+    if (!d->open) { pthread_mutex_unlock(&d->lock); return; }
+    d->open = 0;
+    pthread_cond_broadcast(&d->reply_cv);
+    pthread_cond_broadcast(&d->rx_cv);
+    pthread_mutex_unlock(&d->lock);
+
+    /* A command that already holds cmd_lock finishes (its wait has just been
+     * woken) before the transport goes away; one that takes it afterwards
+     * re-checks `open` and sends nothing. */
+    pthread_mutex_lock(&d->cmd_lock);
     atomic_store(&d->reader_stop, 1);
     if (d->reader_started) {
         pthread_join(d->reader, NULL);
         d->reader_started = 0;
     }
     op_close(&d->t);
-    destroy_sync(d);
-    d->open = 0;
+    pthread_mutex_unlock(&d->cmd_lock);
 }
 
 /* ---- command transaction ------------------------------------------------ */
@@ -611,21 +616,29 @@ static op_status cmd_exchange(op_device *d, const char *line, size_t line_len,
     struct timespec ts;
     int rc = 0;
 
-    if (d == NULL || !d->open || line == NULL || line_len == 0)
+    if (d == NULL || line == NULL || line_len == 0)
         return OP_ERR_PARAM;
     if (payload_len > 0 && payload == NULL)
         return OP_ERR_PARAM;
-    if (line_len >= sizeof numbered - 16) return OP_ERR_PARAM;
+    if (line_len >= sizeof numbered - 16 || payload_len > OP_MSG_MAX) return OP_ERR_PARAM;
     if (timeout_ms == 0) timeout_ms = 1000;
 
     pthread_mutex_lock(&d->cmd_lock);
+
+    pthread_mutex_lock(&d->lock);
+    if (!d->open || d->lost) {
+        pthread_mutex_unlock(&d->lock);
+        pthread_mutex_unlock(&d->cmd_lock);
+        return OP_ERR_NO_DEVICE;
+    }
+    pthread_mutex_unlock(&d->lock);
 
     memcpy(numbered, line, line_len);
     numbered[line_len] = '\0';
     if (op_cmd_is_numbered(numbered)) {
         size_t n;
         seq = d->seq_next++;
-        if (d->seq_next == 0) d->seq_next = 1;
+        if (d->seq_next < 256) d->seq_next = 256;   /* a key byte never looks like one */
         n = op_cmd_number(numbered, sizeof numbered, line_len, seq);
         if (n == 0) { pthread_mutex_unlock(&d->cmd_lock); return OP_ERR_PARAM; }
         line_len = n;
@@ -637,11 +650,12 @@ static op_status cmd_exchange(op_device *d, const char *line, size_t line_len,
     d->reply_valid = 0;
     d->cmd_waiting = wait;
     d->seq_pending = seq;
+    d->cmd_verb    = numbered[2];
     pthread_mutex_unlock(&d->lock);
 
-    st = op_write(&d->t, (const uint8_t *)numbered, line_len, timeout_ms);
-    if (st == OP_OK && payload_len > 0)
-        st = op_write(&d->t, payload, payload_len, timeout_ms);
+    memcpy(d->tx, numbered, line_len);
+    if (payload_len > 0) memcpy(d->tx + line_len, payload, payload_len);
+    st = op_write(&d->t, d->tx, line_len + payload_len, timeout_ms);
 
     if (st != OP_OK || !wait) {
         pthread_mutex_lock(&d->lock);
@@ -652,14 +666,16 @@ static op_status cmd_exchange(op_device *d, const char *line, size_t line_len,
     }
 
     pthread_mutex_lock(&d->lock);
-    deadline_in(&ts, timeout_ms);
-    while (!d->reply_valid && rc != ETIMEDOUT)
+    op_deadline_in(&ts, timeout_ms);
+    while (!d->reply_valid && d->open && !d->lost && rc != ETIMEDOUT)
         rc = pthread_cond_timedwait(&d->reply_cv, &d->lock, &ts);
 
     if (d->reply_valid) {
         if (reply != NULL) *reply = d->reply;
         d->reply_valid = 0;
         st = OP_OK;
+    } else if (!d->open || d->lost) {
+        st = OP_ERR_NO_DEVICE;
     } else {
         op_logf("command %lu timed out after %u ms; its reply, if it comes, "
                 "will be discarded by number", (unsigned long)seq, timeout_ms);
@@ -693,19 +709,21 @@ op_status op_device_pop(op_device *d, unsigned channel, PASSTHRU_MSG *out,
     int rc = 0;
     op_status st;
 
-    if (d == NULL || !d->open || out == NULL || channel >= OP_MAX_CHANNELS)
+    if (d == NULL || out == NULL || channel >= OP_MAX_CHANNELS)
         return OP_ERR_PARAM;
 
     c = &d->ch[channel];
     pthread_mutex_lock(&d->lock);
 
-    if (c->qcount == 0 && timeout_ms > 0) {
-        deadline_in(&ts, timeout_ms);
-        while (c->qcount == 0 && rc != ETIMEDOUT)
+    if (c->qcount == 0 && d->open && !d->lost && timeout_ms > 0) {
+        op_deadline_in(&ts, timeout_ms);
+        while (c->qcount == 0 && d->open && !d->lost && rc != ETIMEDOUT)
             rc = pthread_cond_timedwait(&d->rx_cv, &d->lock, &ts);
     }
 
-    if (c->qcount > 0) {
+    if (!d->open || d->lost) {
+        st = OP_ERR_NO_DEVICE;
+    } else if (c->qcount > 0) {
         op_qhdr h;
         ring_get(c, (uint8_t *)&h, sizeof h);
         memset(out, 0, sizeof *out);
@@ -738,20 +756,24 @@ unsigned op_device_take_dropped(op_device *d, unsigned channel)
     return n;
 }
 
-void op_device_flush_channel(op_device *d, unsigned channel)
+static void flush_locked(op_channel *c)
 {
-    op_channel *c;
-    if (d == NULL || channel >= OP_MAX_CHANNELS) return;
-    c = &d->ch[channel];
-    pthread_mutex_lock(&d->lock);
     c->rq_head = c->rq_tail = c->rq_used = 0;
     c->qcount = 0;
     c->partial_active = 0;
+    c->ext_announced = 0;
     c->dropped = 0;
+}
+
+void op_device_flush_channel(op_device *d, unsigned channel)
+{
+    if (d == NULL || channel >= OP_MAX_CHANNELS) return;
+    pthread_mutex_lock(&d->lock);
+    flush_locked(&d->ch[channel]);
     pthread_mutex_unlock(&d->lock);
 }
 
-op_status op_device_reset_channel(op_device *d, unsigned channel)
+op_status op_device_open_channel(op_device *d, unsigned channel, uint32_t protocol)
 {
     op_channel *c;
     uint8_t *rq;
@@ -762,14 +784,22 @@ op_status op_device_reset_channel(op_device *d, unsigned channel)
     rq = c->rq != NULL ? c->rq : malloc(OP_RXQ_BYTES);
     memset(c, 0, sizeof *c);
     c->rq = rq;
+    if (rq != NULL) {
+        c->open     = 1;
+        c->protocol = protocol;
+    }
     pthread_mutex_unlock(&d->lock);
     return rq != NULL ? OP_OK : OP_ERR_IO;
 }
 
-void op_device_quiet_tx(op_device *d, unsigned channel, int on)
+void op_device_close_channel(op_device *d, unsigned channel)
 {
+    op_channel *c;
     if (d == NULL || channel >= OP_MAX_CHANNELS) return;
+    c = &d->ch[channel];
     pthread_mutex_lock(&d->lock);
-    d->ch[channel].quiet_tx = on;
+    c->open = 0;
+    c->nperiodic = 0;
+    flush_locked(c);
     pthread_mutex_unlock(&d->lock);
 }
