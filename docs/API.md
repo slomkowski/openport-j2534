@@ -43,7 +43,7 @@ this page says so.
 |---|---|
 | `GET_CONFIG`, `SET_CONFIG` | Passed to the cable, which supports a different set per protocol ([below](#configuration-parameters)). The whole list is processed and the call returns the last parameter's status, as Tactrix's driver does; an unsupported parameter answers `ERR_NOT_SUPPORTED`. |
 | `READ_VBATT` | Battery voltage on OBD pin 16, in millivolts. |
-| `FIVE_BAUD_INIT`, `FAST_INIT` | Sent the way Tactrix's driver sends them. `FIVE_BAUD_INIT` needs an output array for the key bytes. Not yet confirmed against a K-line ECU. |
+| `FIVE_BAUD_INIT`, `FAST_INIT` | Sent the way Tactrix's driver sends them. `FIVE_BAUD_INIT` needs an output array for the key bytes. `FIVE_BAUD_INIT` confirmed on an ISO 9141-2 vehicle (key bytes `08 08`); `FAST_INIT` not yet confirmed against a KWP2000 ECU. |
 | `CLEAR_RX_BUFFER` | Empties the channel's receive queue. |
 | `CLEAR_TX_BUFFER` | Nothing to clear: a transmit is on the wire before `PassThruWriteMsgs` returns. A no-op in Tactrix's driver too. |
 | `CLEAR_PERIODIC_MSGS`, `CLEAR_MSG_FILTERS` | One command to the cable each, as Tactrix's driver sends. |
@@ -153,12 +153,13 @@ The full list, with measurements: [AB-OFFICIAL.md](AB-OFFICIAL.md).
 
 ## Known gaps
 
-- K-line has not been confirmed on a vehicle: no K-line ECU answered in the
-  tests so far. The frame layout comes from other implementations
-  ([PROTOCOL.md §7.9](PROTOCOL.md)). Every known K-line use of this cable,
-  Tactrix's own logger sample included, connects with `ISO9141_NO_CHECKSUM`
-  and checksums in the application; do the same, since the cable's own
-  checksum handling is unobserved.
+- ISO 9141-2 works on a vehicle (five-baud init, Mode 01 and 03, 2004 Hyundai
+  Atos); ISO 14230 / KWP2000 and fast init have not met an ECU yet. Without
+  `ISO9141_NO_CHECKSUM` the cable appends the checksum on transmit and strips
+  it on receive, but whether it rejects a bad one is unobserved. Connect with
+  `ISO9141_NO_CHECKSUM` and checksum in the application, as every known
+  K-line use of this cable does: the checksum byte then arrives as the last
+  data byte ([PROTOCOL.md §7.9](PROTOCOL.md)).
 - The L-line and jack channels open as Tactrix's driver opens them, but no
   device on them has been seen to send data. Their frames are taken to have
   the K-line layout.

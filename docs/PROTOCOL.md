@@ -174,8 +174,9 @@ ar<verb> <args>\r\n                                    ASCII reply
 Tactrix's DLL matches every reply to its command by the trailing number
 alone, never by the letter, and requires the number on `arw` (`arw<ch> <b>
 <b> <n>`) and `ary` (`ary<ch> <len> <n>` + bytes) too (read from its code,
-2026-10-07) **[P]**. The one `arw` seen on a cable answered an unnumbered `atw`, so
-this driver accepts an init reply with or without the number.
+2026-10-07) **[P]**. A numbered `atw` gets a numbered `arw` (Hyundai Atos,
+2026-12-17); an unnumbered one ends in 0. This driver accepts an init reply with
+or without the number.
 
 | Reply | Meaning |
 |---|---|
@@ -187,13 +188,14 @@ this driver accepts an init reply with or without the number.
 | `arf<ch> <filter_id>` | filter installed |
 | `arg<ch> <param> <value>` | a configuration value |
 | `arm<ch> <id>` | periodic message started |
-| `arw<ch> <b> <b> [<seq>]` | five-baud init result: the ECU's key bytes, in decimal, then the echoed number **[P]** |
+| `arw<ch> <b> <b> [<seq>]` | five-baud init result: the ECU's key bytes, in decimal, then the echoed number **[V]** |
 | `ary<ch> <n> [<seq>]` + `n` raw bytes | fast init result: the ECU's response **[P]** |
 
 The `arw` form was measured by a third party with Honda HDS on a 2005 Honda
 (`Aiden-korbs/openport2-winarm-j2534`); the `ary` form is the reading of the
 `dschultzca` driver family. On this bench, with no K-line ECU, both inits answer
-`are 7`; a successful init has not been seen here.
+`are 7`. The `arw` form, numbered and not, was measured on a 2004 Hyundai Atos
+(`arw3 8 8 408035`, §7.9); a successful `ary` has still not been seen.
 
 **Every reply echoes the number its command carried.** Add a decimal number
 after a command's arguments and the cable appends it to the reply. Tactrix's DLL
@@ -562,7 +564,7 @@ frame; `caddy_raw_can_replay` in `tests/unit/test_golden.c` guards against that.
 Compared with Tactrix's DLL, the delivered messages are identical: `RxStatus` 0,
 `DataSize` 8, `ExtraDataIndex` 8, CAN id first.
 
-### 7.9 The K-line frame layout **[P]**: echoes measured, received frames not
+### 7.9 The K-line frame layout **[V]**: echoes on the bench, received frames on a vehicle
 
 On channels 3 and 4 (and probably 7–9) frames are not laid out like CAN frames:
 
@@ -634,8 +636,44 @@ att3 5 0 1000000 + 68 6a f1 01 00
   14230's W5, default 300 ms): `aty` sent about 250 ms after a transmit
   answered after 86–95 ms instead of 52 (the Audi, 2026-09-24).
 
-Frames received from an ECU are still unmeasured: how the checksum byte is
-delivered and how a checksum error is marked. Tactrix's changelog for firmware
+**Received frames, measured on a vehicle** (2004 Hyundai Atos 1.0, ISO 9141-2,
+engine ECU 0x11 and a second module 0x18, firmware 1.17.4877, Linux,
+2026-12-17). Five-baud init to 0x33, then Mode 01 PID 00 with the channel
+opened without `ISO9141_NO_CHECKSUM`:
+
+```
+ato3 0 10400 0 / atf3 1 0 1 + 00 00
+atw3 51                          -> arw3 8 8 0          key bytes 08 08, 2.22 s
+att3 5 0 1000000 1 + 68 6a f1 01 00
+  aro 1
+  ar3 05 80 2d 9f cf 7d            START, timestamp
+  ar3 0a 00 48 6b 11 41 00 be 3e b8 11   data, no timestamp, no checksum
+  ar3 05 40 2d a0 44 cb            END, timestamp 30 ms later
+  ar3 05 80 2d a0 9e eb            second ECU: START
+  ar3 0a 00 48 6b 18 41 00 80 00 00 00
+  ar3 05 40 2d a1 37 01            END
+```
+
+- A data frame (`0x00`) is the K-line bytes from the first header byte on,
+  with no timestamp; START and END carry the timestamp and nothing else. Each
+  ECU message is one START / data / END triple. This is the layout above and
+  what `op_frame_has_timestamp()` implements; `analyse_capture.py` returns
+  ASYMMETRIC for this recording.
+- **Without `ISO9141_NO_CHECKSUM` the cable strips the received checksum
+  byte** (and appends one on transmit): `41 00` returns four bitmap bytes and
+  the frame ends with the last of them. Whether it checks the checksum before
+  stripping it, and what it does with a bad one, is still unobserved.
+- **With `ISO9141_NO_CHECKSUM` the checksum byte is delivered** as the last
+  data byte. Sixteen Mode 01 requests and one Mode 03 through `libj2534`,
+  application checksums on both sides, all verified, e.g.
+  `ar3 08 00 48 6b 11 43 00 00 00 00 00 00 07` is no stored codes.
+- A numbered `atw3 51 408035` answers `arw3 8 8 408035`: the five-baud reply
+  echoes the number like every other reply.
+- The first START came 64–118 ms after `att`, `aro` 30–54 ms after it.
+- A K-line ECU may answer with fewer bytes than the PID defines: module 0x18
+  returns PID 01 as `48 6b 18 41 01 00 0d`, one data byte instead of four.
+
+How a checksum error is marked on receive remains unmeasured. Tactrix's changelog for firmware
 1.41 says K-line echoes follow `LOOPBACK` ("you will no longer get echoes of
 your commands unless LOOPBACK=1").
 
@@ -900,7 +938,8 @@ On a 2009 Audi 1.9 TDI, on 2026-09-13:
 
 | Question | What would settle it |
 |---|---|
-| The K-line frame layout (§7.9), the five-baud `arw` reply, a successful fast-init `ary` | one K-line session recorded with `car_capture.py --kline`, or a bench OBD simulator that speaks ISO 9141-2 / KWP2000 |
+| A successful fast-init `ary` (the K-line frame layout and the five-baud `arw` were settled on an ISO 9141-2 vehicle, §7.9) | a KWP2000 ECU answering a fast init, recorded with `car_capture.py --kline` |
+| Whether the cable checks a received K-line checksum before stripping it | a frame with a bad checksum, e.g. from a bench simulator |
 | Whether the L line and the 2.5 mm jack carry data on channels 7–9 | an L-line ECU or an Innovate device |
 | Whether the firmware drives L on channels 3 and 4 | a scope on pin 15 during a five-baud init |
 | How extended addressing (`ISO15765_ADDR_TYPE`) is marked on receive | Tactrix's DLL reads status `0x04` and a 5-byte header (§7.2); a capture from an ECU that uses it would confirm it |

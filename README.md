@@ -103,7 +103,8 @@ difference from Tactrix's driver: [docs/API.md](docs/API.md).
 |---|---|
 | ISO 15765 (diagnostics over CAN) | Works. Tested on vehicles and against a live ECU. |
 | Raw CAN | Works. |
-| K-line: ISO 9141, ISO 14230 | Implemented but not yet confirmed: no K-line ECU has answered in testing so far. |
+| K-line: ISO 9141 | Works. Five-baud init and OBD-II Modes 01 and 03 tested on a vehicle (ISO 9141-2). |
+| K-line: ISO 14230 (KWP2000) | Implemented but not yet confirmed: no KWP2000 ECU has answered a fast init in testing so far. |
 | L-line and 2.5 mm jack channels | Open and configure; no data seen yet. |
 | J1850, SCI | Not supported by the cable. |
 
@@ -123,6 +124,7 @@ with the cable.
 | `PassThruOpen` returns 14 | Another program holds the cable, or on Linux the udev rule is missing. |
 | Every transmit returns 9 (`ERR_TIMEOUT`) | Nothing on the bus acknowledged the frame: no ECU connected, or the ignition is off. |
 | An ECU ignores ISO 15765 requests | Set the `ISO15765_FRAME_PAD` TxFlag. Many ECUs ignore unpadded frames. |
+| `PassThruOpen` returns 7, "not answering the protocol", and the log shows commands sent but nothing read back | On Linux, USB autosuspend (TLP, `powertop --auto-tune`) put the cable to sleep, and its firmware does not wake up from it. Exclude it (TLP: `USB_DENYLIST="0403:cc4d"` in `/etc/tlp.d/`), then replug the cable: a USB reset does not revive it. |
 | A call hangs | That is a bug: every transfer has a time limit. Please report it with the log. |
 
 Do not run your tool with `sudo` to get around an error.
