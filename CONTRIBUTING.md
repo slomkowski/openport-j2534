@@ -3,7 +3,7 @@
 ## What helps most
 
 **Data from a vehicle this driver has not seen**, above all one that answers on
-K-line: K-line is implemented but has never been confirmed on a car.
+K-line. K-line is implemented but has never been confirmed on a car.
 `tools/car/car-session.sh` runs a read-only session and archives everything;
 [docs/CAR-SESSION.md](docs/CAR-SESSION.md) explains what it sends and why each
 request is safe. Attach the archive to an
@@ -17,7 +17,7 @@ vehicle's VIN and contains the cable's serial number
 limit.
 
 **Support for another cable.** The transport interface is
-`src/op_transport.h`; a new cable is a new transport, not a rewrite.
+`src/op_transport.h`. A new cable needs a new transport, not a rewrite.
 
 ## Build and test
 
@@ -37,7 +37,8 @@ A change is ready when:
 
 - `make test` passes with no cable attached;
 - `make CFLAGS="-O2 -g -Werror"` builds cleanly on macOS and on Linux (a
-  container is enough);
+  container is enough), and with `CC=i686-w64-mingw32-gcc` and
+  `CC=x86_64-w64-mingw32-gcc` for Windows;
 - anything measured on a cable or a vehicle is written down in
   [docs/PROTOCOL.md](docs/PROTOCOL.md), with the date, how it was measured and
   a confidence marker ([V], [P] or [U]);
@@ -64,19 +65,23 @@ A change is ready when:
 | Path | What |
 |---|---|
 | `include/j2534/j2534.h` | The J2534 API, plus Tactrix's own constants |
-| `src/op_j2534.c` | The fourteen `PassThru*` functions |
+| `src/op_j2534.c` | The 14 `PassThru*` functions |
 | `src/op_device.c` | Channels, the reader thread, reassembly, matching replies to commands |
 | `src/op_proto.c` | Encoding commands and decoding replies; no I/O, fully unit-tested |
 | `src/op_transport.h`, `op_usb.c`, `op_serial.c` | The byte pipe to the cable: libusb, or the serial device |
+| `src/op_win.c`, `op_win_ids.h`, `op_winreg.c`, `j2534*.def` | Windows: the byte pipe, how Windows names the cable, `regsvr32` registration, the DLL's exports |
+| `src/op_env.h` | Reading `OPENPORT_*`: on Windows from the process environment, which every C library shares |
 | `src/op_log.c`, `op_error.c` | `OPENPORT_LOG`, and the `PassThruGetLastError` text |
 | `examples/` | `op_smoke`, `op_iso15765`, `op_kline`: end-to-end checks on a cable |
 | `tests/unit/`, `tests/mock/` | Unit tests over a mock transport, and vehicle recordings |
-| `tests/sim/` | A simulated cable behind a pty, with fault injection |
+| `tests/sim/` | A simulated cable behind a pty, or a named pipe on Windows, with fault injection |
+| `tests/windows/` | The Windows DLL under Wine against the native library; `regsvr32` and loading from the registry, on Windows |
+| `.github/workflows/` | CI on Linux, macOS and Windows; the Windows DLLs attached to each release |
 | `tests/fuzz/` | Fuzzer for the reply parser |
 | `tests/differential/` | Comparison with another J2534 library |
 | `tools/ab-official/` | Comparison with Tactrix's Windows DLL, run under Wine in Docker |
 | `tools/car/` | Read-only vehicle capture and analysis |
-| `tools/probe/`, `tools/usbtap/` | USB descriptor dump; USB traffic recorder (macOS) |
+| `tools/probe/`, `tools/usbtap/` | USB descriptor dump, and on Windows which driver the cable has; USB traffic recorder (macOS) |
 
 ## License
 

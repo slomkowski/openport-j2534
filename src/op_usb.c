@@ -36,6 +36,7 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE /* pthread_set_qos_class_self_np */
 #endif
+#include "op_printf.h"
 #include "op_transport.h"
 #include "op_log.h"
 #include "op_time.h"
@@ -111,7 +112,7 @@ struct op_usb {
 
 static _Thread_local char g_detail[256];
 
-__attribute__((format(printf, 1, 2)))
+OP_PRINTF(1, 2)
 static void set_detail(const char *fmt, ...)
 {
     va_list ap;
@@ -235,6 +236,7 @@ static op_status usb_write(op_transport *t, const uint8_t *buf, size_t len,
 {
     op_usb *u;
     size_t sent = 0;
+    unsigned long long deadline;
 
     if (t == NULL || t->impl == NULL || (buf == NULL && len > 0))
         return OP_ERR_PARAM;
@@ -243,15 +245,24 @@ static op_status usb_write(op_transport *t, const uint8_t *buf, size_t len,
     if (timeout_ms == 0) timeout_ms = OP_MIN_TIMEOUT_MS;
 
     op_log_bytes("TX", buf, len);
+    deadline = op_mono_ms() + timeout_ms;
 
     /* Bulk writes can be short. Keep going until the whole command is on the
      * wire or the transfer genuinely fails — a half-written command line would
      * desynchronise the device's parser. */
     while (sent < len) {
         int moved = 0;
-        int r = libusb_bulk_transfer(u->handle, u->ep_out,
-                                     (unsigned char *)(uintptr_t)(buf + sent),
-                                     (int)(len - sent), &moved, timeout_ms);
+        /* Once part of the command is out, the rest has OP_WRITE_GRACE_MS
+         * more, once. libusb reads a timeout of 0 as unlimited. */
+        unsigned left = op_ms_left(deadline + (sent > 0 ? OP_WRITE_GRACE_MS : 0u));
+        int r;
+        if (left == 0) {
+            op_logf("usb_write: the cable took %zu of %zu bytes", sent, len);
+            return OP_ERR_STALLED;
+        }
+        r = libusb_bulk_transfer(u->handle, u->ep_out,
+                                 (unsigned char *)(uintptr_t)(buf + sent),
+                                 (int)(len - sent), &moved, left);
         if (r != LIBUSB_SUCCESS) {
             op_logf("usb_write: %s after %zu/%zu bytes",
                     libusb_error_name(r), sent, len);

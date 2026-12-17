@@ -551,7 +551,10 @@ op_status op_device_open(op_device *d)
     {
         struct timeval tv;
         gettimeofday(&tv, NULL);
-        d->seq_next = 256 + (uint32_t)((tv.tv_sec * 1000 + tv.tv_usec / 1000) % 900000);
+        /* In 64 bits: tv_sec is a 32-bit long on Windows, and the product
+         * does not fit one. */
+        d->seq_next = 256 + (uint32_t)(((uint64_t)tv.tv_sec * 1000u
+                                        + (uint64_t)tv.tv_usec / 1000u) % 900000u);
     }
     d->seq_pending = 0;
     atomic_store(&d->reader_stop, 0);
@@ -635,7 +638,10 @@ static op_status cmd_exchange(op_device *d, const char *line, size_t line_len,
 
     memcpy(numbered, line, line_len);
     numbered[line_len] = '\0';
-    if (op_cmd_is_numbered(numbered)) {
+    /* A command nobody waits for goes out unnumbered, as Tactrix's DLL sends
+     * it: the cable then sends no reply, and takes the next command 0.4 ms
+     * sooner (a 50-frame write, 2026-11-13). */
+    if (wait && op_cmd_is_numbered(numbered)) {
         size_t n;
         seq = d->seq_next++;
         if (d->seq_next < 256) d->seq_next = 256;   /* a key byte never looks like one */
