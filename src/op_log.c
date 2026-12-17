@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "op_log.h"
+#include "op_env.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -20,11 +21,12 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static void log_init_locked(void)
 {
     const char *dest, *hex;
+    char dest_buf[1024], hex_buf[8];
 
     if (g_init) return;
     g_init = 1;
 
-    dest = getenv("OPENPORT_LOG");
+    dest = op_getenv("OPENPORT_LOG", dest_buf, sizeof dest_buf);
     if (dest == NULL || dest[0] == '\0') return;
 
     if (strcmp(dest, "-") == 0 || strcmp(dest, "stderr") == 0) {
@@ -36,10 +38,9 @@ static void log_init_locked(void)
                     dest, strerror(errno));
             return;
         }
-        setvbuf(g_log, NULL, _IOLBF, 0);
     }
 
-    hex = getenv("OPENPORT_LOG_HEX");
+    hex = op_getenv("OPENPORT_LOG_HEX", hex_buf, sizeof hex_buf);
     g_hex = (hex != NULL && hex[0] == '1');
 }
 
@@ -50,6 +51,9 @@ void op_log_init(void)
     pthread_mutex_unlock(&g_lock);
 }
 
+/* Flushed by hand after every entry: Windows has no line buffering (its C
+ * library reads _IOLBF as full buffering), and a log is read while the
+ * program that writes it is still running, or after it has crashed. */
 static void stamp(void)
 {
     struct timeval tv;
@@ -68,6 +72,7 @@ void op_logf(const char *fmt, ...)
         vfprintf(g_log, fmt, ap);
         va_end(ap);
         fputc('\n', g_log);
+        fflush(g_log);
     }
     pthread_mutex_unlock(&g_lock);
 }
@@ -85,6 +90,7 @@ void op_log_bytes(const char *tag, const uint8_t *buf, size_t len)
             fprintf(g_log, "%02x ", buf[i]);
         }
         fputc('\n', g_log);
+        fflush(g_log);
     }
     pthread_mutex_unlock(&g_lock);
 }

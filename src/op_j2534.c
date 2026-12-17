@@ -10,10 +10,12 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
+#include "op_printf.h"
 #include "j2534/j2534.h"
 #include "op_device.h"
 #include "op_error.h"
 #include "op_log.h"
+#include "op_env.h"
 #include "op_proto.h"
 
 #include <stdarg.h>
@@ -60,17 +62,25 @@ static void rec_msg(const PASSTHRU_MSG *m)
     rec_hex(m->Data, m->DataSize > J2534_MSG_DATA_MAX ? J2534_MSG_DATA_MAX : m->DataSize);
 }
 
+/* Ends a record line. Flushed by hand: Windows has no line buffering, and a
+ * recording is read while the program is still running or after it crashed. */
+static void rec_end(void)
+{
+    fputc('\n', g_rec);
+    fflush(g_rec);
+}
+
 static int rec_on(void)
 {
     if (g_rec == NULL) {
-        const char *path = getenv("OPENPORT_RECORD");
-        if (path != NULL && *path != '\0' && (g_rec = fopen(path, "a")) != NULL)
-            setvbuf(g_rec, NULL, _IOLBF, 0);
+        char buf[1024];
+        const char *path = op_getenv("OPENPORT_RECORD", buf, sizeof buf);
+        if (path != NULL && *path != '\0') g_rec = fopen(path, "a");
     }
     return g_rec != NULL;
 }
 
-static void rec_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void rec_line(const char *fmt, ...) OP_PRINTF(1, 2);
 static void rec_line(const char *fmt, ...)
 {
     va_list ap;
@@ -78,7 +88,7 @@ static void rec_line(const char *fmt, ...)
     va_start(ap, fmt);
     vfprintf(g_rec, fmt, ap);
     va_end(ap);
-    fputc('\n', g_rec);
+    rec_end();
 }
 
 static void rec_msgs(const char *head, const PASSTHRU_MSG *m, J_U32 n)
@@ -88,7 +98,7 @@ static void rec_msgs(const char *head, const PASSTHRU_MSG *m, J_U32 n)
     fputs(head, g_rec);
     if (m == NULL) n = 0;
     for (i = 0; i < n && i < 64; i++) rec_msg(&m[i]);
-    fputc('\n', g_rec);
+    rec_end();
 }
 
 /* A reason set deeper down (a size range, a dead K-line) is kept; only a
@@ -198,7 +208,7 @@ static long periodic_stop(op_device *d, op_channel *c, J_U32 channel, unsigned s
 
 /* ---- 1. PassThruOpen ---------------------------------------------------- */
 
-long PassThruOpen(const void *pName, J_U32 *pDeviceID)
+long J2534_API PassThruOpen(const void *pName, J_U32 *pDeviceID)
 {
     op_device *d = op_device_get();
     op_status st;
@@ -283,7 +293,7 @@ long PassThruOpen(const void *pName, J_U32 *pDeviceID)
 
 /* ---- 2. PassThruClose --------------------------------------------------- */
 
-long PassThruClose(J_U32 DeviceID)
+long J2534_API PassThruClose(J_U32 DeviceID)
 {
     op_device *d = op_device_get();
     char line[OP_CMD_MAX];
@@ -311,7 +321,7 @@ long PassThruClose(J_U32 DeviceID)
 
 /* ---- 3. PassThruConnect ------------------------------------------------- */
 
-long PassThruConnect(J_U32 DeviceID, J_U32 ProtocolID, J_U32 Flags,
+long J2534_API PassThruConnect(J_U32 DeviceID, J_U32 ProtocolID, J_U32 Flags,
                      J_U32 BaudRate, J_U32 *pChannelID)
 {
     op_device *d = op_device_get();
@@ -385,7 +395,7 @@ long PassThruConnect(J_U32 DeviceID, J_U32 ProtocolID, J_U32 Flags,
 
 /* ---- 4. PassThruDisconnect ---------------------------------------------- */
 
-long PassThruDisconnect(J_U32 ChannelID)
+long J2534_API PassThruDisconnect(J_U32 ChannelID)
 {
     op_device *d = op_device_get();
     char line[OP_CMD_MAX];
@@ -409,7 +419,7 @@ long PassThruDisconnect(J_U32 ChannelID)
 
 /* ---- 5. PassThruReadMsgs ------------------------------------------------ */
 
-long PassThruReadMsgs(J_U32 ChannelID, PASSTHRU_MSG *pMsg, J_U32 *pNumMsgs,
+long J2534_API PassThruReadMsgs(J_U32 ChannelID, PASSTHRU_MSG *pMsg, J_U32 *pNumMsgs,
                       J_U32 Timeout)
 {
     op_device *d = op_device_get();
@@ -565,7 +575,7 @@ static long write_one(op_device *d, J_U32 channel, const PASSTHRU_MSG *m,
                 (unsigned long)channel);
 
     /* The firmware's transmit budget, as the vendor DLL sets it: the caller's
-     * Timeout in microseconds, one second for a Timeout of 0. */
+     * Timeout in microseconds, or for a Timeout of 0 the budget above. */
     if (timeout_ms != 0)
         budget_us = timeout_ms > 4294967u ? 4294967295u : timeout_ms * 1000u;
     n = op_cmd_transmit(line, sizeof line, (unsigned)channel,
@@ -579,7 +589,7 @@ static long write_one(op_device *d, J_U32 channel, const PASSTHRU_MSG *m,
                       timeout_ms, NULL);
 }
 
-long PassThruWriteMsgs(J_U32 ChannelID, const PASSTHRU_MSG *pMsg,
+long J2534_API PassThruWriteMsgs(J_U32 ChannelID, const PASSTHRU_MSG *pMsg,
                        J_U32 *pNumMsgs, J_U32 Timeout)
 {
     op_device *d = op_device_get();
@@ -615,7 +625,8 @@ long PassThruWriteMsgs(J_U32 ChannelID, const PASSTHRU_MSG *pMsg,
         gettimeofday(&start, NULL);
 
         while (sent < want) {
-            long elapsed_ms, remaining;
+            long elapsed_ms;
+            J_U32 remaining;
             long rc;
 
             gettimeofday(&now, NULL);
@@ -625,9 +636,8 @@ long PassThruWriteMsgs(J_U32 ChannelID, const PASSTHRU_MSG *pMsg,
 
             if (Timeout == 0) {
                 /* J2534: queue the message and return at once. The transmit
-                 * is numbered like any other, so its reply is recognised and
-                 * dropped whenever it arrives instead of being read as the
-                 * answer to the next command. */
+                 * goes out unnumbered (op_device_send_nowait), so the cable
+                 * sends no reply to it. */
                 rc = write_one(d, ChannelID, &pMsg[sent], 0);
                 if (rc != STATUS_NOERROR) {
                     *pNumMsgs = sent;
@@ -636,8 +646,10 @@ long PassThruWriteMsgs(J_U32 ChannelID, const PASSTHRU_MSG *pMsg,
                 sent++;
                 continue;
             } else {
-                remaining = (long)Timeout - elapsed_ms;
-                if (remaining <= 0) {
+                /* Unsigned: Timeout reaches 0xFFFFFFFF, which a 32-bit
+                 * long (Windows) would read as negative. */
+                remaining = (J_U32)elapsed_ms < Timeout ? Timeout - (J_U32)elapsed_ms : 0;
+                if (remaining == 0) {
                     *pNumMsgs = sent;
                     op_err_set("PassThruWriteMsgs: %lu of %lu sent before the "
                                "%lu ms budget expired",
@@ -647,7 +659,8 @@ long PassThruWriteMsgs(J_U32 ChannelID, const PASSTHRU_MSG *pMsg,
                 }
             }
 
-            rc = write_one(d, ChannelID, &pMsg[sent], (unsigned)remaining);
+            rc = write_one(d, ChannelID, &pMsg[sent],
+                           remaining > 0xFFFFFFFFu ? 0xFFFFFFFFu : (unsigned)remaining);
             if (rc != STATUS_NOERROR) {
                 *pNumMsgs = sent;
                 return fail(rc, "PassThruWriteMsgs");
@@ -663,7 +676,7 @@ long PassThruWriteMsgs(J_U32 ChannelID, const PASSTHRU_MSG *pMsg,
 
 /* Scheduled by the firmware (`atm`/`atn`), as Tactrix's DLL does: the
  * interval is kept to 0.1 ms and nothing on the host has to be awake. */
-long PassThruStartPeriodicMsg(J_U32 ChannelID, const PASSTHRU_MSG *pMsg,
+long J2534_API PassThruStartPeriodicMsg(J_U32 ChannelID, const PASSTHRU_MSG *pMsg,
                               J_U32 *pMsgID, J_U32 TimeInterval)
 {
     op_device *d = op_device_get();
@@ -715,7 +728,7 @@ long PassThruStartPeriodicMsg(J_U32 ChannelID, const PASSTHRU_MSG *pMsg,
     return STATUS_NOERROR;
 }
 
-long PassThruStopPeriodicMsg(J_U32 ChannelID, J_U32 MsgID)
+long J2534_API PassThruStopPeriodicMsg(J_U32 ChannelID, J_U32 MsgID)
 {
     op_device *d = op_device_get();
     op_channel *c;
@@ -737,7 +750,7 @@ long PassThruStopPeriodicMsg(J_U32 ChannelID, J_U32 MsgID)
 
 /* ---- 9. PassThruStartMsgFilter ------------------------------------------ */
 
-long PassThruStartMsgFilter(J_U32 ChannelID, J_U32 FilterType,
+long J2534_API PassThruStartMsgFilter(J_U32 ChannelID, J_U32 FilterType,
                             const PASSTHRU_MSG *pMaskMsg,
                             const PASSTHRU_MSG *pPatternMsg,
                             const PASSTHRU_MSG *pFlowControlMsg,
@@ -758,7 +771,7 @@ long PassThruStartMsgFilter(J_U32 ChannelID, J_U32 FilterType,
     if (rec_on()) {
         fprintf(g_rec, "filter %lu %lu", (unsigned long)ChannelID, (unsigned long)FilterType);
         rec_msg(pMaskMsg); rec_msg(pPatternMsg); rec_msg(pFlowControlMsg);
-        fputc('\n', g_rec);
+        rec_end();
     }
     if (!d->open) return fail(ERR_INVALID_DEVICE_ID, "PassThruStartMsgFilter");
     if (channel_of(d, ChannelID) == NULL)
@@ -840,7 +853,7 @@ long PassThruStartMsgFilter(J_U32 ChannelID, J_U32 FilterType,
 
 /* ---- 10. PassThruStopMsgFilter ------------------------------------------ */
 
-long PassThruStopMsgFilter(J_U32 ChannelID, J_U32 FilterID)
+long J2534_API PassThruStopMsgFilter(J_U32 ChannelID, J_U32 FilterID)
 {
     op_device *d = op_device_get();
     char line[OP_CMD_MAX];
@@ -861,7 +874,7 @@ long PassThruStopMsgFilter(J_U32 ChannelID, J_U32 FilterID)
 
 /* ---- 11. PassThruSetProgrammingVoltage ---------------------------------- */
 
-long PassThruSetProgrammingVoltage(J_U32 DeviceID, J_U32 PinNumber, J_U32 Voltage)
+long J2534_API PassThruSetProgrammingVoltage(J_U32 DeviceID, J_U32 PinNumber, J_U32 Voltage)
 {
     op_device *d = op_device_get();
     char line[OP_CMD_MAX];
@@ -920,7 +933,7 @@ long PassThruSetProgrammingVoltage(J_U32 DeviceID, J_U32 PinNumber, J_U32 Voltag
 
 /* ---- 12. PassThruReadVersion -------------------------------------------- */
 
-long PassThruReadVersion(J_U32 DeviceID, char *pFirmwareVersion,
+long J2534_API PassThruReadVersion(J_U32 DeviceID, char *pFirmwareVersion,
                          char *pDllVersion, char *pApiVersion)
 {
     op_device *d = op_device_get();
@@ -944,7 +957,7 @@ long PassThruReadVersion(J_U32 DeviceID, char *pFirmwareVersion,
 
 /* ---- 13. PassThruGetLastError ------------------------------------------- */
 
-long PassThruGetLastError(char *pErrorDescription)
+long J2534_API PassThruGetLastError(char *pErrorDescription)
 {
     rec_line("lasterr");
     if (pErrorDescription == NULL) return ERR_NULL_PARAMETER;
@@ -1107,7 +1120,7 @@ static long ioctl_init(op_device *d, J_U32 ChannelID, int five_baud,
     return STATUS_NOERROR;
 }
 
-long PassThruIoctl(J_U32 ChannelID, J_U32 IoctlID, const void *pInput,
+long J2534_API PassThruIoctl(J_U32 ChannelID, J_U32 IoctlID, const void *pInput,
                    void *pOutput)
 {
     op_device *d = op_device_get();
@@ -1124,7 +1137,7 @@ long PassThruIoctl(J_U32 ChannelID, J_U32 IoctlID, const void *pInput,
                 fprintf(g_rec, " %lu=%lu", (unsigned long)l->ConfigPtr[i].Parameter,
                         IoctlID == SET_CONFIG ? (unsigned long)l->ConfigPtr[i].Value : 0UL);
         }
-        fputc('\n', g_rec);
+        rec_end();
     }
     if (!d->open) return fail(ERR_INVALID_DEVICE_ID, "PassThruIoctl");
 
