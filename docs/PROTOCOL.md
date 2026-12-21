@@ -10,9 +10,16 @@ Measured on firmware 1.17.4877, on macOS 26.6 (Apple Silicon) with libusb
 come from a 2012 VW Caddy, a 2009 Audi 1.9 TDI and a production chassis ECU on
 a bench harness (§10).
 
+The K-line vehicle measurements (§3, §7.9) come from a Hyundai Atos Prime 1.1
+(1086 cm³, first registered 2005), on Linux, through a counterfeit OpenPort 2.0
+bought on AliExpress. It reports firmware 1.17.4877 like the genuine cable; whether it
+behaves the same in every detail is unknown.
+
+The markers below tag each section and claim:
+
 | Marker | Meaning |
 |---|---|
-| **[V]** | Verified on the cable above |
+| **[V]** | Verified on a cable named above |
 | **[P]** | Partly verified: the shape is confirmed, a detail is not |
 | **[U]** | Unverified: inferred, needs a bus to confirm |
 
@@ -147,7 +154,7 @@ ar<verb> <args>\r\n                                    ASCII reply
 ## 3. Replies and sequence numbers **[V]**
 
 A numbered `atw` gets a numbered `arw`; an unnumbered one ends in 0
-(Hyundai Atos, 2026-12-17). This driver accepts an init reply with or without
+(Hyundai Atos Prime, 2026-12-17). This driver accepts an init reply with or without
 the number.
 
 | Reply | Meaning |
@@ -164,7 +171,7 @@ the number.
 | `ary<ch> <n> [<seq>]` + `n` raw bytes | fast init result: the ECU's response **[P]** |
 | `arp <service> <len> [<seq>]` + `len` bytes | application-service result (§4), read from Tactrix's DLL **[P]** |
 
-The `arw` form was measured on a 2004 Hyundai Atos (§7.9). A successful `ary`
+The `arw` form comes from a 2005 Hyundai Atos Prime (§7.9). A successful `ary`
 has not been seen yet.
 
 **Every reply echoes the number its command carried.** When a decimal number
@@ -481,7 +488,10 @@ channel 5 is closed.
 On a raw CAN channel (5), every frame arrives with status `0x00`, our own and
 the ECU's alike (Caddy, 2026-09-13). One frame is one whole message.
 
-### 7.9 The K-line frame layout **[V]**: echoes on the bench, received frames on a vehicle
+### 7.9 The K-line frame layout **[V]**
+
+Verified (**[V]**, see the markers at the top) twice: the cable's echoes on
+the bench, and frames received from ECUs on a vehicle.
 
 On channels 3 and 4 (and probably 7–9), frames are not laid out like CAN frames:
 
@@ -494,9 +504,9 @@ On channels 3 and 4 (and probably 7–9), frames are not laid out like CAN frame
 
 Two independent sources give this layout. The first is one code lineage, from
 `NikolaKozina/j2534` (2018) to `opta-j2534-rs` and `emdzej/j2534`. Its users
-got checksum-valid frames from Subaru, BMW and Honda ECUs by reading data from
-the byte after the status. No repository held a capture of a received K-line
-frame; the Hyundai Atos recording below is the first.
+get checksum-valid frames from Subaru, BMW and Honda ECUs by reading data from
+the byte after the status. The Hyundai Atos Prime recording below shows
+received frames in this layout.
 
 The second source is Tactrix's DLL (read from its code) **[P]**. On channels 3,
 4, 7, 8 and 9, only a START or END frame whose body is exactly four bytes
@@ -535,9 +545,9 @@ att3 5 0 1000000 + 68 6a f1 01 00
   **[P]**. An `aty` sent about 250 ms after a transmit answered after 86–95 ms
   (the Audi, 2026-09-24).
 
-**Received frames, measured on a vehicle** (2004 Hyundai Atos 1.0, ISO 9141-2,
-engine ECU 0x11 and a second module 0x18, firmware 1.17.4877, Linux,
-2026-12-17). Five-baud init to 0x33, then Mode 01 PID 00 with the channel
+**Received frames, measured on a vehicle** (Hyundai Atos Prime 1.1, first
+registered 2005, ISO 9141-2, engine ECU 0x11 and a second module 0x18,
+counterfeit cable with firmware 1.17.4877, Linux, 2026-12-17). Five-baud init to 0x33, then Mode 01 PID 00 with the channel
 opened without `ISO9141_NO_CHECKSUM`:
 
 ```
@@ -568,7 +578,7 @@ att3 5 0 1000000 1 + 68 6a f1 01 00
   `ar3 08 00 48 6b 11 43 00 00 00 00 00 00 07` is no stored codes.
 - A numbered `atw3 51 408035` answers `arw3 8 8 408035`: the five-baud reply
   echoes the number like every other reply.
-- The first START came 64–118 ms after `att`, `aro` 30–54 ms after it.
+- The first START arrives 64–118 ms after `att`, `aro` 30–54 ms after it.
 - A K-line ECU may answer with fewer bytes than the PID defines: module 0x18
   returns PID 01 as `48 6b 18 41 01 00 0d`, one data byte instead of four.
 

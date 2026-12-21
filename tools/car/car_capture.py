@@ -322,7 +322,7 @@ def parse_frames(buf):
             # CAN (channels 5, 6): status, timestamp, data. K-line and the
             # other channels: a START/END frame is status + timestamp, any
             # other frame is status + data (PROTOCOL.md 7.9, measured on a
-            # 2004 Hyundai Atos, 2026-12-17). The raw body is kept as well,
+            # 2005 Hyundai Atos Prime, 2026-12-17). The raw body is kept as well,
             # so the analyser can still test either layout.
             can = buf[i + 2] in b"56"
             marker = len(body) == 5 and body[0] & 0xC0

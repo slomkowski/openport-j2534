@@ -150,8 +150,9 @@ returns `ERR_FAILED` ([PROTOCOL.md §7.9](PROTOCOL.md)).
 
 ## Known gaps
 
-- ISO 9141-2 works on a vehicle (five-baud init, Modes 01 and 03, 2004 Hyundai
-  Atos), with the frame layout from [PROTOCOL.md §7.9](PROTOCOL.md). ISO 14230 /
+- ISO 9141-2 works on a vehicle (five-baud init, Modes 01 and 03, 2005 Hyundai
+  Atos Prime 1.1, through a counterfeit OpenPort 2.0), with the frame layout
+  from [PROTOCOL.md §7.9](PROTOCOL.md). ISO 14230 /
   KWP2000 and `FAST_INIT` have not met an ECU yet.
 - Every known K-line use of this cable, Tactrix's own logger sample included,
   connects with `ISO9141_NO_CHECKSUM` and computes checksums in the
